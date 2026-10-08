@@ -107,6 +107,25 @@ it('pauses only the instructor attempt while a post-junior continuation approval
   expect(result.text).toContain('Continued');
 });
 
+it('warns the instructor once per window as it runs low, and renews windows without a count cap', async () => {
+  let reads = 0, approvals = 0, last = '';
+  const f = await setup((body, _req, res) => {
+    last = JSON.stringify(body.messages);
+    completion(res, reads < 12 ? { tool: { name: 'read', arguments: { path: `source-${reads++}.txt` } } } : { text: 'Read them all.' });
+  });
+  for (let index = 0; index < 12; index++) await writeFile(join(f.cwd, `source-${index}.txt`), `source ${index}`);
+  const allowance = new RequestAllowance({ calls: 20, modelCalls: 50, timeoutMs: 10_000, delegations: 3 }, undefined,
+    { instructorCalls: 5, juniorCalls: 20, maxContinuationBatches: 1 });
+  const result = await runAttempt({ ...f, tier: 'normal', workload: 'coder', web: false, prompt: 'Read the sources.', allowance,
+    approve: async approval => { if (approval.kind === 'continuation_budget') approvals++; return true; } });
+  expect(result.success, JSON.stringify(result)).toBe(true);
+  expect(result.toolCalls).toBe(12);
+  // Windows of 5: renewed before calls 6 and 11, warned after calls 4 and 9.
+  expect(approvals).toBe(2);
+  expect(last.split('[warn] Remaining execution budget').length - 1).toBe(2);
+  expect(last).toContain('Record unresolved problems and handoff notes in STATUS.md.');
+});
+
 it('cancellation during a ready renewal gate admits no tool and creates no receipt', async () => {
   let providerCalls = 0;
   const f = await setup((_body, _req, res) => {

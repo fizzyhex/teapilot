@@ -266,7 +266,7 @@ export class TaskStore {
   }
   grantInstructorBatch(expectedBatch: number): boolean {
     const budget = this.state.request?.toolBudget;
-    if (!budget || this.state.request!.continuationDenied || budget.continuationBatches !== expectedBatch || budget.continuationBatches >= budget.maxContinuationBatches) return false;
+    if (!budget || this.state.request!.continuationDenied || budget.continuationBatches !== expectedBatch || !budget.maxContinuationBatches) return false;
     const next = Math.min(budget.instructorBatchCalls, this.remaining().calls);
     if (next <= 0) return false;
     this.change(state => { const value = state.request!.toolBudget!; value.continuationBatches++; value.instructorGranted += next; });

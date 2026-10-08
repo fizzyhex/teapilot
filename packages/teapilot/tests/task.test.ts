@@ -117,6 +117,12 @@ it('persists instructor grants, counters, limits, and denial across reopen, rese
   restored.startRequest('next-request', { calls: 40, modelCalls: 80, timeoutMs: 60_000, delegations: 6, instructorCalls: 12, juniorCalls: 9, maxContinuationBatches: 1 });
   expect(restored.continuationDenied).toBe(false);
   expect(restored.toolBudget()).toMatchObject({ instructorCalls: 0, instructorGranted: 12, continuationBatches: 0, instructorBatchCalls: 12, juniorMaxCalls: 9, maxContinuationBatches: 1 });
+  // Renewals are not capped by count, only by the request's calls.
+  charge(restored, 12);
+  expect(restored.grantInstructorBatch(0)).toBe(true);
+  charge(restored, 12);
+  expect(restored.grantInstructorBatch(1)).toBe(true);
+  expect(restored.toolBudget()).toMatchObject({ instructorGranted: 36, continuationBatches: 2 });
 });
 
 it('lets a legacy request use its full hard aggregate allowance without inventing a soft cap', async () => {

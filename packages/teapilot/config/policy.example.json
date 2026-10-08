@@ -14,7 +14,7 @@
   },
   "limits": {
     "maxTurns": 500,
-    "maxToolCalls": 40,
+    "maxToolCalls": 150,
     "planningToolCalls": 24,
     "attemptTimeoutMs": 900000,
     "requestTimeoutMs": 60000,

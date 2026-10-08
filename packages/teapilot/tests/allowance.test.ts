@@ -46,9 +46,9 @@ it('does not pause the shared deadline for juniors or compaction', () => {
   } finally { vi.useRealTimers(); }
 });
 
-it('renews only instructor grants, with two bounded batches and a request-local denial latch', async () => {
-  const allowance = new RequestAllowance({ calls: 5, modelCalls: 8, timeoutMs: 1000, delegations: 6 }, undefined,
-    { instructorCalls: 2, juniorCalls: 2, maxContinuationBatches: 2 });
+it('renews only instructor grants, as often as the hard request cap allows', async () => {
+  const allowance = new RequestAllowance({ calls: 7, modelCalls: 8, timeoutMs: 1000, delegations: 6 }, undefined,
+    { instructorCalls: 2, juniorCalls: 2, maxContinuationBatches: 1 });
   const approve = vi.fn(async () => true);
   expect(allowance.consumeTool()).toBe(true);
   expect(allowance.consumeTool()).toBe(true);
@@ -61,9 +61,13 @@ it('renews only instructor grants, with two bounded batches and a request-local 
   expect(allowance.consumeTool()).toBe(true);
   expect(await allowance.ensureInstructor(undefined, approve)).toBe('ready');
   expect(allowance.consumeTool()).toBe(true);
+  expect(allowance.consumeTool()).toBe(true);
+  // A third renewal: the count is not capped, only the request's calls are.
+  expect(await allowance.ensureInstructor(undefined, approve)).toBe('ready');
+  expect(allowance.consumeTool()).toBe(true);
   expect(allowance.consumeTool()).toBe(false);
   expect(await allowance.ensureInstructor(undefined, approve)).toBe('exhausted');
-  expect(approve).toHaveBeenCalledTimes(2);
+  expect(approve).toHaveBeenCalledTimes(3);
 });
 
 it('denial cannot prompt repeatedly or admit further instructor calls in the same process', async () => {
@@ -86,7 +90,8 @@ it('keeps aggregate hard capacity and planning initial grants separate from inst
   expect(allowance.callsRemainingFor()).toBe(20);
   expect(approve).toHaveBeenCalledTimes(1);
 
-  const config = { policy: { limits: { maxToolCalls: 24, instructorToolCalls: 20, juniorToolCalls: 20, maxContinuationBatches: 2 } } } as any;
+  const config = { policy: { limits: { maxToolCalls: 24, instructorToolCalls: 20, juniorToolCalls: 20 } } } as any;
+  expect(resolveToolBudget({ policy: { limits: { maxToolCalls: 150 } } } as any)).toMatchObject({ instructorCalls: 50, maxContinuationBatches: 1 });
   expect(resolveToolBudget(config, { readOnly: true })).toMatchObject({ instructorCalls: 24, maxContinuationBatches: 0 });
   expect(resolveToolBudget(config, { side: true })).toMatchObject({ instructorCalls: 24, maxContinuationBatches: 0 });
 });

@@ -2,6 +2,7 @@ import type { TaskStore } from '../workspace/task.js';
 import type { Approve } from '../execution/policy.js';
 import type { Config } from '../config.js';
 
+/** maxContinuationBatches: 0 turns renewals off; any other value lets the user renew the instructor's window as often as request calls allow. */
 export interface ToolBudgetLimits { instructorCalls?: number; juniorCalls?: number; juniorPool?: number; maxContinuationBatches?: number }
 /** Fewer calls than this cannot work and still report, so a junior is not started with them. */
 export const juniorMinCalls = 8;
@@ -12,11 +13,12 @@ export function resolveToolBudget(config: Config, scope: { readOnly?: boolean; c
   const limits = config.policy.limits;
   const excluded = Boolean(scope.readOnly || scope.casual || scope.side || scope.junior);
   return {
-    instructorCalls: excluded ? limits.maxToolCalls : Math.min(limits.maxToolCalls, limits.instructorToolCalls ?? 20),
+    instructorCalls: excluded ? limits.maxToolCalls : Math.min(limits.maxToolCalls, limits.instructorToolCalls ?? 50),
     juniorCalls: limits.juniorToolCalls ?? 20,
     // Juniors draw from a pool of their own, so an instructor's work never starves the next junior.
     juniorPool: Math.min(limits.juniorPoolCalls ?? limits.maxToolCalls, scope.readOnly ? limits.planningToolCalls ?? planningCallLimit : Infinity),
-    maxContinuationBatches: excluded ? 0 : limits.maxContinuationBatches ?? 2,
+    // Users are trusted: renewals are still asked for (and may be auto-approved), but never capped.
+    maxContinuationBatches: excluded ? 0 : 1,
   };
 }
 
@@ -136,7 +138,7 @@ export class RequestAllowance {
     if (signal?.aborted) return 'exhausted';
     if (this.task && !this.task.toolBudget()) return 'ready';
     if (this.callsRemainingFor() > 0) return 'ready';
-    if (!this.maxContinuationBatches || this.batches >= this.maxContinuationBatches || this.task && !this.task.toolBudget()) return 'exhausted';
+    if (!this.maxContinuationBatches || this.task && !this.task.toolBudget()) return 'exhausted';
     if (!approve) return 'exhausted';
     if (!this.renewal) this.renewal = this.renew(signal, approve).finally(() => { this.renewal = undefined; });
     return this.renewal;
@@ -187,3 +189,12 @@ export class RequestAllowance {
 }
 
 export const planningCallLimit = 24;
+
+/** Share of a window left when its owner is warned: 10 of 50. */
+export const budgetWarningShare = 0.2;
+/** The one warning an agent gets as its tool-call window runs low; a pattern inspired by mini-SWE-agent's step-limit warning. */
+export function budgetWarning(handoff: string): string {
+  return '[warn] Remaining execution budget\n\n'
+    + 'You are approaching your step limit. Your current solution will be submitted when the limit is reached.\n'
+    + `Stop debugging individual issues and focus on making the solution executable. Record unresolved problems and handoff notes in ${handoff}.`;
+}

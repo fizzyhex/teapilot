@@ -240,7 +240,7 @@ it('tells a junior to report before the tool limit stops it', async () => {
     if (junior(body)) {
       juniorCalls++;
       // It keeps working until the host says its calls are nearly spent.
-      return completion(res, JSON.stringify(body.messages).includes('tool calls left: call report now')
+      return completion(res, JSON.stringify(body.messages).includes('handoff notes in your report')
         ? { tool: { name: 'report', arguments: { status: 'stuck', summary: 'Parsed half the table; rows are in notes.txt.' } } }
         : { tool: { name: 'write', arguments: { path: 'notes.txt', content: `row ${juniorCalls}` } } });
     }

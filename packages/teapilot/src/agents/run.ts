@@ -18,7 +18,7 @@ import { accessTools, type AccessAdmin } from './access.js';
 import { ask } from './ask.js';
 import { casualPrompt } from './casual.js';
 import { delegateTool, delegationMinContext, delegationPrompt, juniorPrompt, juniorTools, juniorPlayWithheld, juniorReportMargin, reportTool, type JuniorRole } from './delegate.js';
-import { RequestAllowance, planningCallLimit, resolveToolBudget } from './allowance.js';
+import { RequestAllowance, budgetWarning, budgetWarningShare, planningCallLimit, resolveToolBudget } from './allowance.js';
 import { planText, looksLikePlan } from '../workspace/plan.js';
 import { coder } from './coder.js';
 import { compactionSettings, coveredTurns, cutMessages, markTurn, SessionLog, shouldCompact, summarise, summaryLength, summaryMessage, turnMark, type Compaction } from './compaction.js';
@@ -223,7 +223,9 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const playing = Boolean(input.play) && effectiveConfig.policy.permissions.includes('discord.play');
   const profile = playing ? { ...tierProfile, maxOutputTokens: Math.max(tierProfile.maxOutputTokens, Math.min(playOutputTokens, model.maxOutputTokens)) } : tierProfile;
   const inference: InferenceState = { turns: 0 };
-  let toolLimit = false, timeout = false, searchFailed = false, capabilityDenied = false, limitWarned = false;
+  let toolLimit = false, timeout = false, searchFailed = false, capabilityDenied = false;
+  /** The window last warned about: the instructor's grant, which grows with each renewal, or 0 for a junior's only window. */
+  let warnedWindow: number | undefined;
   let budgetDenialSynthesis = false, budgetDenialSynthesisStarted = false;
   /** A reply that ended to call a tool but carried no call the server could parse. */
   const lost = (message: { stopReason?: string; content: Array<{ type: string }> }) => message.stopReason === 'toolUse' && !message.content.some(part => part.type === 'toolCall');
@@ -792,12 +794,18 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         repository: ownFiles && workspaceFolder !== undefined && hasRepository(workspaceFolder),
       }, text => tipsShown.has(text)) : undefined;
       if (tip) { tipsShown.add(tipText(tip)); tipFor.set(toolCall.id, tip.name); }
-      // A junior stopped by the limit ends without a report, and its instructor learns nothing of what it found.
+      // One warning per window as it runs low. Checkpointing orchestrators hand off through checkpoint notices instead;
+      // planners, side questions and chat have nothing to hand off. A junior stopped by the limit ends without a report,
+      // so it is warned with room left to write one.
       let lastCalls: string | undefined;
-      const callsLeft = Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining(input.junior?.name));
-      if (input.junior && !limitWarned && callsLeft <= juniorReportMargin) {
-        limitWarned = true;
-        lastCalls = `[notice] ${Math.max(0, callsLeft)} tool calls left: call report now (stuck if unfinished), with what you found and the files it is saved in.`;
+      if (input.junior || (!input.readOnly && !input.casual && !input.side && !checkpointing)) {
+        const window = input.junior ? config.policy.limits.maxToolCalls : Math.min(allowance.instructorBatchCalls, config.policy.limits.maxToolCalls);
+        const left = input.junior ? Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining(input.junior.name)) : allowance.callsRemainingFor();
+        const current = input.junior ? 0 : allowance.instructorGranted;
+        if (warnedWindow !== current && left <= Math.max(input.junior ? juniorReportMargin : 1, Math.ceil(window * budgetWarningShare))) {
+          warnedWindow = current;
+          lastCalls = budgetWarning(input.junior ? 'your report' : 'STATUS.md');
+        }
       }
       const sourceNote = origin === 'saved-output' ? '[source] saved execution output; this inspection does not establish the current workspace file or revision.'
         : origin === 'transcript' ? '[source] execution history, not current workspace source.' + (task ? ' task_state can list bounded receipts without replaying this transcript.' : '') : undefined;
