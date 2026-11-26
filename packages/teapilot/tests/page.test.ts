@@ -186,7 +186,18 @@ missing();
   expect(rtc).toContain('refused webrtc server 192.168.1.2: private and local addresses are never reached');
   expect(rtc).toContain('refused webrtc 10.0.0.9: private and local addresses are never reached');
 
+  // Pointer lock is emulated, so a mouse-look page never confines the real cursor; look() sends its relative movement.
+  await writeFile(join(f.cwd, 'look.html'), `<canvas id="c" style="width:100vw;height:100vh"></canvas><script>
+window.turned = 0; c.onclick = () => c.requestPointerLock();
+addEventListener('mousemove', event => { if (document.pointerLockElement === c) turned += event.movementX; });
+</script>`);
+  await view!.execute('10', { path: 'look.html' });
+  expect(textOf(await act!.execute('11', { script: "await click(); await look(90, 10); const locked = document.pointerLockElement?.id; await press('Escape'); await look(40); return [locked, turned, document.pointerLockElement]", screenshot: false })))
+    .toContain('script returned: [\n "c",\n 90,\n null\n]');
+
   if (!ffmpeg) return;
+  // A recording that shows the counter change is animated; a page that never changes would make a still picture.
+  await view!.execute('12', { path: '.' });
   const recorded = textOf(await act!.execute('8', { script: "for (let i = 0; i < 3; i++) { await press('ArrowUp'); await sleep(100); }", save: 'clips/count.webp' }));
   expect(recorded).toContain('saved the recording as clips/count.webp');
   const webp = await readFile(join(f.cwd, 'clips/count.webp'));

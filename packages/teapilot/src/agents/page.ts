@@ -170,7 +170,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     return `saved ${file.video ? 'the recording' : 'the screenshot'} as ${shown(policy, file.path)}.`;
   }
 
-  const scriptHelp = 'the body of an async function run in the page; return a value to see it. helpers send real input: await click(selector or {x, y}), drag(from, to), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), sleep(ms), waitFor(selector or fn, ms); $ and $$ query the page.';
+  const scriptHelp = 'the body of an async function run in the page; return a value to see it. helpers send real input: await click(selector or {x, y}; none clicks the centre), drag(from, to), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), look(dx, dy) for mouse-look, sleep(ms), waitFor(selector or fn, ms); $ and $$ query the page.';
   const view: AgentTool = {
     name: 'page_view', label: 'View page',
     description: `open a page in a headless browser to check it as a person would: a ${policy.own ? 'workspace' : 'repository'} file or folder (served over http from its root, so root-relative links work), or a public http(s) url. reports ${vision ? 'a screenshot, ' : 'an outline of the page, '}js errors, console output, failed requests and what changed since your last look. the page stays open for page_act. pages can load public urls but only with requests that read; private networks are unreachable.`,

@@ -9,6 +9,7 @@ import type { AddressPolicy } from '../policy.js';
 import { Cdp } from './cdp.js';
 import { PageHost, readingMethods, type Refusal, type SiteFiles } from './host.js';
 import { helperSource, keyEvent, modifierBits } from './input.js';
+import { pointerLockShim } from './pointer.js';
 import { webrtcGuard } from './webrtc.js';
 
 export interface Viewport { name: string; width: number; height: number; mobile: boolean }
@@ -144,7 +145,9 @@ export class PageSession {
     ];
     if (main) enable.push(cdp.send('Page.enable', {}, sessionId), cdp.send('Log.enable', {}, sessionId), cdp.send('Runtime.addBinding', { name: '__teapilotInput' }, sessionId));
     // Every frame gets the WebRTC guard before its own scripts run; workers have no peer connections, and refuse both.
-    enable.push(cdp.send('Runtime.addBinding', { name: '__teapilotNotice' }, sessionId), cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: webrtcGuard(this.webrtc) }, sessionId));
+    enable.push(cdp.send('Runtime.addBinding', { name: '__teapilotNotice' }, sessionId), cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: webrtcGuard(this.webrtc) }, sessionId),
+      // A real pointer lock would confine the cursor of whoever sits at this computer; pages get an emulated one.
+      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: pointerLockShim }, sessionId));
     await Promise.all(enable.map(step => step.catch(() => undefined)));
     await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => undefined);
     if (!main) await cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
