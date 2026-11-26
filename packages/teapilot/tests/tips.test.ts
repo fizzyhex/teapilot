@@ -32,6 +32,13 @@ it('asks for a multi-angle check once blender runs', () => {
   expect(pick({ tool: 'bash', command: 'blender -b --python scene.py' }, ['checkModel'])).toBeUndefined();
 });
 
+it('suggests aiming a camera when its angles are set by hand', () => {
+  expect(pick({ tool: 'edit', path: 'scene.py', content: 'cam.rotation_euler = (math.radians(85), 0, 0)' })).toBe('aimCamera');
+  expect(pick({ path: 'scene.py', content: 'camera.rotation_euler[0] = 1.2' })).toBe('aimCamera');
+  expect(pick({ path: 'scene.py', content: 'sun.rotation_euler = (1, 0, 0)' })).toBeUndefined();
+  expect(pick({ path: 'scene.py', content: 'cam.rotation_euler = (1, 0, 0)' }, ['aimCamera'])).toBeUndefined();
+});
+
 it('points local images at read rather than the browser', () => {
   const tools = new Set(['read', 'page_view']);
   expect(pick({ tool: 'page_view', path: 'C:/work/render.png', tools })).toBe('readImage');

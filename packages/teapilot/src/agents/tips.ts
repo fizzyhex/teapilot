@@ -48,6 +48,10 @@ export const TIPS: readonly Tip[] = [
     when: runsBlender,
   },
   {
+    name: 'aimCamera', content: 'aim a camera at its subject (a `TRACK_TO` constraint on an empty) rather than guessing rotation angles.',
+    when: call => changes(call) && extension(call.path) === 'py' && /\bcam\w*\.rotation_euler\b/i.test(call.content ?? ''),
+  },
+  {
     name: 'readImage', content: '`read` opens a local image directly; `page_view` is for web pages.',
     when: call => call.tool === 'page_view' && call.succeeded && images.includes(extension(call.path) ?? '') && !/^https?:/i.test(call.path ?? '') && call.tools.has('read'),
   },
