@@ -1,7 +1,8 @@
-import { lstat, realpath, readFile } from 'node:fs/promises';
+import { lstat, open, realpath, readFile } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { Config } from '../config.js';
+import { sniffImage } from '../discord/images.js';
 import type { Permission } from './grants.js';
 
 export interface Approval { kind: 'route' | 'shell' | 'overwrite' | 'capability' | 'access' | 'play' | 'network' | 'continue' | 'continuation_budget'; summary: string; details?: string; signal?: AbortSignal; permissions?: Permission[]; cwd?: string; duration?: 'session' }
@@ -40,9 +41,19 @@ export function protectedPart(part: string): boolean {
 /** Tools that take a directory, or nothing for the root, where the others take a file. */
 const listing = new Set(['ls', 'find', 'grep']);
 
+/** Read refuses bigger files; a picture is sent to a model downscaled, so one that can see may read pictures up to the second. */
+const readLimit = 1_000_000, pictureLimit = 64_000_000;
+const isPicture = async (path: string) => {
+  const file = await open(path, 'r');
+  try { const head = Buffer.alloc(12); const { bytesRead } = await file.read(head, 0, 12, 0); return Boolean(sniffImage(head.subarray(0, bytesRead))); }
+  finally { await file.close(); }
+};
+
 export class ExecutionPolicy {
   denied = false;
   shellRan = false;
+  /** Whether read shows pictures to the model (agents/tools.ts), which lets it read large ones. */
+  seesPictures = false;
   /**
    * `scratch` is the session's scratchpad folder: files there are the agent's own working material, so reading and
    * writing them needs no repository permission or approval, and they never count as changes to the project.
@@ -98,7 +109,9 @@ export class ExecutionPolicy {
         const actual = relative(base !== this.root ? await realpath(base) : this.root, await realpath(current));
         if (actual === '..' || actual.startsWith(`..${sep}`) || isAbsolute(actual)) throw new PolicyDenied(`Path resolves outside ${where}`);
         // Saved output in the scratchpad is read a window at a time, so its size is no reason to refuse it.
-        if (current === target && info.isFile() && !mutation && !scratch && info.size > 1_000_000) throw new PolicyDenied('Read a smaller file (maximum 1 MB)');
+        // Too big to read is a mistake to correct, not a refusal: the attempt goes on.
+        if (current === target && info.isFile() && !mutation && !scratch && info.size > readLimit
+          && !(this.seesPictures && info.size <= pictureLimit && await isPicture(current))) throw new Error(`Read a smaller file (maximum 1 MB${this.seesPictures ? ', or 64 MB for a picture' : ''})`);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }

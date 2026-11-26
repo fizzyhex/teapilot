@@ -125,3 +125,18 @@ it('withholds repository access for a turn: it is neither available nor asked fo
   expect(await repositoryOffered(repo, 'ask')).toBe(false);
   expect(await repositoryOffered(f.cwd, 'code')).toBe(false);
 });
+
+it('refuses large files without ending the attempt, and lets a model that sees read large pictures', async () => {
+  const f = await setup();
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(1_200_000)]);
+  await writeFile(join(f.cwd, 'render.png'), png);
+  await writeFile(join(f.cwd, 'dump.bin'), Buffer.alloc(1_200_000));
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => true);
+  await expect(policy.path('render.png', false)).rejects.toThrow('maximum 1 MB');
+  policy.seesPictures = true;
+  expect(await policy.path('render.png', false)).toBe(join(f.cwd, 'render.png'));
+  await expect(policy.path('dump.bin', false)).rejects.toThrow('64 MB for a picture');
+  const read = policy.wrap(createReadTool(f.cwd));
+  await expect(read.execute('r', { path: 'dump.bin' })).rejects.toThrow('maximum 1 MB');
+  expect(policy.denied).toBe(false);
+});

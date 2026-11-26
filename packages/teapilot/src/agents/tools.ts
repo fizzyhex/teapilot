@@ -265,6 +265,7 @@ export function sessionTools(policy: ExecutionPolicy, options: SessionToolOption
     } finally { release?.(); }
   } } : tool;
   const shell = options.shell === 'host' ? hostShell(root) : options.shell;
+  policy.seesPictures = Boolean(options.vision);
   return [
     options.vision ? seeingRead(root) : boundedRead(createReadTool(root, { operations: { readFile, access, detectImageMimeType: async () => null } })),
     createWriteTool(root), createEditTool(root),

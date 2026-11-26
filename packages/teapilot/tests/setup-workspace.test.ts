@@ -73,7 +73,7 @@ it('installs nothing when declined, and says which tools are missing', async () 
   expect(logs.join('\n')).toContain('Workspace tools not found inside the sandbox: ffmpeg, imagemagick, node. Install them for all users');
 });
 
-it('offers teapilot's own ImageMagick when the sandbox has none', async () => {
+it("offers teapilot's own ImageMagick when the sandbox has none", async () => {
   const f = await fixture(); cleanup.push(f.cleanup);
   const { io, calls } = sandbox('installed');
   let magick = false;
