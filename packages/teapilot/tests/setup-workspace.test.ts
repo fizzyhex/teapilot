@@ -38,6 +38,8 @@ function sandbox(state: 'not set up' | 'ready' | 'installed', platform: NodeJS.P
     installWindows: async () => { calls.push('windows'); account = true; return true; },
     pandocAvailable: () => true,
     installPandoc: async () => { calls.push('pandoc'); pandoc = true; },
+    imagemagickAvailable: () => true,
+    installImageMagick: async () => { calls.push('imagemagick'); },
     installPythonPackages: async () => { calls.push('packages'); packages = true; },
   };
   return { io, calls };
@@ -69,6 +71,19 @@ it('installs nothing when declined, and says which tools are missing', async () 
   expect(await configureWorkspaceStep(f.config, env, screen, new AbortController().signal, io)).toBe('workspaces: on (python)');
   expect(calls).toEqual(['status']);
   expect(logs.join('\n')).toContain('Workspace tools not found inside the sandbox: ffmpeg, imagemagick, node. Install them for all users');
+});
+
+it('offers teapilot's own ImageMagick when the sandbox has none', async () => {
+  const f = await fixture(); cleanup.push(f.cleanup);
+  const { io, calls } = sandbox('installed');
+  let magick = false;
+  io.status = async () => { calls.push('status'); return { available: true, shell: 'bash', python: { executable: 'python', abi: 'x' },
+    tools: [...system.filter(entry => entry.kind !== 'imagemagick' || magick), ...extras] }; };
+  io.installImageMagick = async () => { calls.push('imagemagick'); magick = true; };
+  const { screen, asked } = ui(setUp);
+  expect(await configureWorkspaceStep(f.config, {}, screen, new AbortController().signal, io)).toContain('magick');
+  expect(asked[0]).toContain('ImageMagick 7.1.2-36');
+  expect(calls).toEqual(['status', 'imagemagick', 'status']);
 });
 
 it('asks nothing when everything is already installed', async () => {

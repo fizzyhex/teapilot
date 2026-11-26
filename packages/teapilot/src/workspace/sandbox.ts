@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { cleanChildEnvironment } from '../execution/policy.js';
 import { gitBash, gitForWindows, msysPath, shellQuote } from '../execution/shell.js';
-import { packagesFolder, pandocFolder, pythonAbi, pythonPackages, toolsFolder, type PythonInfo } from './toolchain.js';
+import { findBlender, imagemagickBin, packagesFolder, pandocFolder, pythonAbi, pythonPackages, toolsFolder, type PythonInfo } from './toolchain.js';
 
 /** How workspace commands are sandboxed: WORKSPACE_SANDBOX, WORKSPACE_ALLOWED_DOMAINS and WORKSPACE_DENIED_DOMAINS. */
 export interface WorkspaceSettings {
@@ -59,6 +59,7 @@ const probes: Array<{ name: string; commands: string[] }> = [
   { name: 'pandoc', commands: ['pandoc --version'] },
   { name: 'node', commands: ['node --version'] },
   { name: 'git', commands: ['git --version'] },
+  { name: 'blender', commands: ['blender --version'] },
 ];
 const versionOf = (name: string, output: string): string | undefined => {
   const line = output.split(/\r?\n/).find(text => text.trim())?.trim() ?? '';
@@ -102,6 +103,8 @@ export class SrtSandbox implements WorkspaceSandbox {
   /** teapilot's own tools and Python packages, when installed: before the system's on PATH, and on PYTHONPATH. */
   private toolPath: string[] = [];
   private pythonPath?: string;
+  /** Windows: a folder with a .curlrc for curl's revocation check, which cannot reach its servers from the sandbox. */
+  private curlHome?: string;
   private readonly probeFolder: string;
 
   constructor(private readonly stateDir: string, private readonly settings: WorkspaceSettings = defaultWorkspaceSettings, private readonly configDir?: string) {
@@ -128,6 +131,10 @@ export class SrtSandbox implements WorkspaceSandbox {
     catch (error) { return unavailable(`The sandbox could not start: ${error instanceof Error ? error.message : String(error)}`); }
     const pandoc = pandocFolder(this.stateDir);
     if (await stat(join(pandoc, windows ? 'pandoc.exe' : 'pandoc')).catch(() => undefined)) this.toolPath = [pandoc];
+    const magick = imagemagickBin(this.stateDir);
+    if (await stat(join(magick, windows ? 'magick.exe' : 'magick')).catch(() => undefined)) this.toolPath.push(magick);
+    const blender = await findBlender();
+    if (blender) this.toolPath.push(blender);
     const tools: Tool[] = [];
     const probe = (command: string) => this.execute(this.probeFolder, command, { timeoutSeconds: 20, network: async () => false }).catch(() => undefined);
     let python: PythonInfo & { command: string } | undefined;
@@ -193,6 +200,12 @@ export class SrtSandbox implements WorkspaceSandbox {
     const tools = toolsFolder(this.stateDir);
     await mkdir(tools, { recursive: true });
     await execFileAsync('icacls', [tools, '/grant', `*${user.sid}:(OI)(CI)RX`], { windowsHide: true });
+    // curl checks a certificate's revocation through Windows, which fetches the lists outside the sandbox's proxy, so
+    // every https request failed and models turned to --insecure. Best effort still refuses a certificate known revoked.
+    const curl = join(tools, 'curl');
+    await mkdir(curl, { recursive: true });
+    await writeFile(join(curl, '.curlrc'), 'ssl-revoke-best-effort\n');
+    this.curlHome = curl;
     this.srtWin = { path: copy };
     return undefined;
   }
@@ -247,6 +260,7 @@ export class SrtSandbox implements WorkspaceSandbox {
       // On Windows the sandbox account does not own the workspace, which git refuses without this. Set from the
       // environment it is command scope, the only scope besides system and global that git trusts it from.
       GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*',
+      ...(windows && this.curlHome ? { CURL_HOME: this.curlHome } : {}),
       ...options.env,
     };
     // Windows starts the command from the sandbox account's own environment and passes only what the command

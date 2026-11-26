@@ -1,7 +1,7 @@
 import { during, type ActivityUI } from '../activity.js';
 import type { Config } from '../config.js';
 import type { SandboxStatus } from './sandbox.js';
-import { pandocAsset, pandocRelease, pythonPackages, toolsFolder, type PythonInfo } from './toolchain.js';
+import { imagemagickAsset, imagemagickRelease, pandocAsset, pandocRelease, pythonPackages, toolsFolder, type PythonInfo } from './toolchain.js';
 
 export interface WorkspaceUI extends ActivityUI {
   confirm(message: string): Promise<boolean>;
@@ -18,6 +18,9 @@ export interface WorkspaceIO {
   /** Whether pandoc publishes a build for this platform. */
   pandocAvailable(): boolean;
   installPandoc(stateDir: string, signal: AbortSignal): Promise<unknown>;
+  /** Whether ImageMagick publishes a portable build for this platform. */
+  imagemagickAvailable(): boolean;
+  installImageMagick(stateDir: string, signal: AbortSignal): Promise<unknown>;
   installPythonPackages(stateDir: string, python: PythonInfo, signal: AbortSignal): Promise<unknown>;
 }
 
@@ -31,6 +34,8 @@ export const defaultWorkspaceIO: WorkspaceIO = {
   installWindows: async () => (await import('./sandbox.js')).installWindowsSandbox(),
   pandocAvailable: () => Boolean(pandocAsset()),
   installPandoc: async (stateDir, signal) => (await import('./toolchain.js')).installPandoc(stateDir, signal),
+  imagemagickAvailable: () => Boolean(imagemagickAsset()),
+  installImageMagick: async (stateDir, signal) => (await import('./toolchain.js')).installImageMagick(stateDir, signal),
   installPythonPackages: async (stateDir, python, signal) => (await import('./toolchain.js')).installPythonPackages(stateDir, python, signal),
 };
 
@@ -55,11 +60,12 @@ export async function configureWorkspace(config: Config, ui: WorkspaceUI, signal
     if (io.platform === 'linux' && missing.length) ui.log(`Install them with your package manager, for example: sudo apt install ${missing.join(' ')}`);
     return status;
   }
-  // pandoc and the Python packages are teapilot's to install: one pinned copy, read-only to every workspace.
+  // pandoc, ImageMagick and the Python packages are teapilot's to install: one pinned copy, read-only to every workspace.
   const has = (kind: string) => status.tools.some(tool => tool.kind === kind);
   const python = status.python;
   const offers = [
     ...!has('pandoc') && io.pandocAvailable() ? [{ name: 'pandoc', label: `pandoc ${pandocRelease.version} (GPL-2.0, about 40 MB from GitHub, checked against its pinned checksum)`, install: () => io.installPandoc(config.stateDir, signal) }] : [],
+    ...!has('imagemagick') && io.imagemagickAvailable() ? [{ name: 'ImageMagick', label: `ImageMagick ${imagemagickRelease.version} (ImageMagick license, about 35 MB from GitHub, checked against its pinned checksum)`, install: () => io.installImageMagick(config.stateDir, signal) }] : [],
     ...pythonPackages.some(entry => !has(entry.name.toLowerCase())) && python ? [{ name: 'Python packages', label: `${pythonPackages.map(entry => `${entry.name} ${entry.version}`).join(', ')} (prebuilt, from PyPI for ${python.executable})`, install: () => io.installPythonPackages(config.stateDir, python, signal) }] : [],
   ];
   if (offers.length && await ui.confirm(`Install ${offers.map(offer => offer.label).join(' and ')} into ${toolsFolder(config.stateDir)} for workspace commands? Commands can read them there but not change them.`)) {
