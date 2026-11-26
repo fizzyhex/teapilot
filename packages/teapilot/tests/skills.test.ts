@@ -108,6 +108,21 @@ it('retrieves supporting text without executing it and still works without scrat
   expect(JSON.stringify(compacted)).toContain('skill reference:');
 });
 
+it('copies a supporting file whole through the session writer, without showing it', async () => {
+  const f = await setup();
+  await mkdir(join(f.root, 'example', 'utils'));
+  const script = Array.from({ length: 150 }, (_, index) => `print(${index})`).join('\n');
+  await writeFile(join(f.root, 'example', 'utils', 'sheet.py'), script);
+  const skills = skillTools(f.catalog), tool = skills.tools[0]!;
+  await expect(tool.execute('a', { id: 'example', file: 'utils/sheet.py', copy: 'sheet.py' })).rejects.toThrow('nothing here can write');
+  const written: Array<[string, string]> = [];
+  skills.copier.write = async (path, content) => { written.push([path, content]); };
+  const text = textOf(await tool.execute('b', { id: 'example', file: 'utils/sheet.py', copy: 'sheet.py' }));
+  expect(written).toEqual([['sheet.py', script]]);
+  expect(text).toBe('copied utils/sheet.py from skill example (150 lines) to sheet.py');
+  await expect(tool.execute('c', { copy: 'x.py' })).rejects.toThrow('require a skill ID');
+});
+
 it('keeps long source-qualified IDs bounded and marks instructions clipped by their retrieval handles', async () => {
   const f = await setup();
   const file = `${'h'.repeat(230)}.md`;

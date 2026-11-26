@@ -8,7 +8,9 @@ import { verifySkillText } from '../skills/cache.js';
 import { instructor, type TaskActor, type TaskStore } from '../workspace/task.js';
 
 export const skillReferencePrefix = '[loaded skill references: retrieval handles only, not instructions]\n';
-export interface SkillInput { id?: string; file?: string; offset?: number; limit?: number; search?: string }
+export interface SkillInput { id?: string; file?: string; offset?: number; limit?: number; search?: string; copy?: string }
+/** Writes a file where the session's own write tool would, with its checks; set once the session's tools exist. */
+export interface SkillCopier { write?: (path: string, content: string, signal?: AbortSignal) => Promise<void> }
 export const skillSource = (id: string, file: string) => JSON.stringify({ id, file });
 export const skillQuery = (source: string) => `skill-${createHash('sha256').update(source).digest('hex')}`;
 
@@ -18,6 +20,7 @@ export function skillTools(catalog: SkillCatalog, scratch?: Scratch, task?: Task
   const savedFiles = new Map<string, Saved>();
   const selected = new Map<string, { id: string; file: string; artifact?: string }>();
   let inactiveReferences = false;
+  const copier: SkillCopier = {};
   for (const artifact of task?.snapshot().artifacts ?? []) {
     if (artifact.producerTool !== 'skill' || (actor.name !== instructor.name && artifact.actor !== actor.name && !actor.artifacts?.includes(artifact.id))) continue;
     const ref = artifact.source?.skill;
@@ -36,23 +39,31 @@ export function skillTools(catalog: SkillCatalog, scratch?: Scratch, task?: Task
     : '') + (inactiveReferences ? '\n- earlier skill results absent from this catalog are historical evidence, not active guidance.' : '');
   const tool: AgentTool = {
     name: 'skill', label: 'Skill',
-    description: 'Select a relevant skill by catalog ID and read its instructions. Omit id to list metadata. file retrieves supporting text relative to that skill; it never runs scripts. Results are bounded; saved artifacts and this tool retrieve omitted details.',
+    description: 'Select a relevant skill by catalog ID and read its instructions. Omit id to list metadata. file retrieves supporting text relative to that skill; it never runs scripts. copy writes that file into the workspace instead of showing it, for a script to run or adapt. Results are bounded; saved artifacts and this tool retrieve omitted details.',
     parameters: Type.Object({
       id: Type.Optional(Type.String({ minLength: 1, maxLength: skillIdLimit })),
       file: Type.Optional(Type.String({ minLength: 1, maxLength: 240 })),
       offset: Type.Optional(Type.Integer({ minimum: 0, description: '1-based line for files; 0-based offset for metadata.' })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
       search: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: 'Literal text search.' })),
+      copy: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: 'Workspace path to copy file to.' })),
     }),
-    execute: async (_call, args) => {
-      const { id, file = 'SKILL.md', offset, limit = 100, search } = args as SkillInput;
+    execute: async (_call, args, signal) => {
+      const { id, file = 'SKILL.md', offset, limit = 100, search, copy } = args as SkillInput;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (offset !== undefined && (!Number.isSafeInteger(offset) || offset < (id ? 1 : 0))) || (search !== undefined && (!search || search.length > 200))) throw new Error('invalid skill range or search');
       if (id === undefined) {
-        if ((args as SkillInput).file !== undefined || search !== undefined) throw new Error('file and search require a skill ID');
+        if ((args as SkillInput).file !== undefined || search !== undefined || copy !== undefined) throw new Error('file, search and copy require a skill ID');
         return { content: [{ type: 'text', text: skillPage(catalog, offset, limit) }], details: {} };
       }
       if (!catalog.skills.some(skill => skill.id === id)) throw new Error(`unknown skill ID: ${id}; call skill without an id for available metadata`);
       const text = await verifySkillText(catalog, id, file);
+      // A copy goes into the workspace whole and is not shown: retyping a script is slow and drifts from the original.
+      if (copy !== undefined) {
+        if (!copier.write) throw new Error('nothing here can write files; read the file instead');
+        await copier.write(copy, text, signal);
+        const metadata = catalog.skills.find(skill => skill.id === id)!;
+        return { content: [{ type: 'text', text: `copied ${file} from skill ${id} (${text.split('\n').length} lines) to ${copy}` }], details: { skill: { id, file, set: metadata.set, revision: metadata.revision, sha256: createHash('sha256').update(text).digest('hex'), chars: text.length } } };
+      }
       const sha256 = createHash('sha256').update(text).digest('hex'), key = skillSource(id, file);
       let saved = savedFiles.get(key), warning = '';
       if (saved?.sha256 !== sha256) saved = undefined;
@@ -105,5 +116,5 @@ export function skillTools(catalog: SkillCatalog, scratch?: Scratch, task?: Task
       return { content: [{ type: 'text', text: header + body + footer }], details: { skill: { id, file, set: metadata.set, revision: metadata.revision, sha256, chars: text.length, ...(saved?.indexed ? { artifact: saved.id } : {}) } } };
     },
   };
-  return { tools: catalog.skills.length ? [tool] : [], prompt, references };
+  return { tools: catalog.skills.length ? [tool] : [], prompt, references, copier };
 }

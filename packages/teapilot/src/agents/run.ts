@@ -311,6 +311,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (config.test?.fixture && model.toolCalling) setup.tools.push(fixtureTool(config.test.fixture, () => telemetry.event('fixture_invocation', { tool: config.test!.fixture!.name, attempt: input.attempt ?? 0 })));
     if (task && model.toolCalling && !input.side && !input.casual) setup.tools.push(...taskTools(task, actor));
     setup.tools.push(...skills.tools);
+    const writer = setup.tools.find(tool => tool.name === 'write');
+    skills.copier.write = writer ? async (path, content, signal) => { await writer.execute('skill_copy', { path, content }, signal); } : undefined;
     setup.systemPrompt += skills.prompt;
     if (input.conversational) setup.systemPrompt += '\nKeep context for follow-up turns; do not treat each message as an unrelated task.';
     if (input.junior) setup.systemPrompt += juniorPrompt(input.junior);
