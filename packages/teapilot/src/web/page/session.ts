@@ -9,6 +9,7 @@ import type { AddressPolicy } from '../policy.js';
 import { Cdp } from './cdp.js';
 import { PageHost, readingMethods, type Refusal, type SiteFiles } from './host.js';
 import { helperSource, keyEvent, modifierBits } from './input.js';
+import { webrtcGuard } from './webrtc.js';
 
 export interface Viewport { name: string; width: number; height: number; mobile: boolean }
 export const viewports = {
@@ -83,7 +84,8 @@ export class PageSession {
   url?: string;
   private recording?: { video: string; target: string };
 
-  constructor(private readonly options: { bin: string; stateDir: string; name: string; files: SiteFiles; policy?: AddressPolicy; run?: Runner }) {
+  /** `webrtc` lets pages make direct connections (PAGE_WEBRTC), kept off private addresses; without it the browser refuses them. */
+  constructor(private readonly options: { bin: string; stateDir: string; name: string; files: SiteFiles; policy?: AddressPolicy; run?: Runner; webrtc?: boolean }) {
     this.host = new PageHost(options.files, options.policy);
   }
 
@@ -119,7 +121,7 @@ export class PageSession {
     await this.agent(['close'], 15_000).catch(() => undefined);
     this.launch = {
       AGENT_BROWSER_PROXY: this.host.origin, AGENT_BROWSER_PROXY_BYPASS: '<-loopback>', AGENT_BROWSER_IDLE_TIMEOUT_MS: String(15 * 60_000),
-      AGENT_BROWSER_ARGS: '--disable-background-networking,--webrtc-ip-handling-policy=disable_non_proxied_udp,--force-webrtc-ip-handling-policy',
+      AGENT_BROWSER_ARGS: ['--disable-background-networking', ...this.webrtc ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--force-webrtc-ip-handling-policy']].join(','),
     };
     const opened = await this.agent<{ targetId?: string }>(['open', 'about:blank'], 60_000);
     const { cdpUrl } = await this.agent<{ cdpUrl?: string }>(['get', 'cdp-url'], 15_000);
@@ -141,6 +143,8 @@ export class PageSession {
       cdp.send('Network.enable', {}, sessionId),
     ];
     if (main) enable.push(cdp.send('Page.enable', {}, sessionId), cdp.send('Log.enable', {}, sessionId), cdp.send('Runtime.addBinding', { name: '__teapilotInput' }, sessionId));
+    // Every frame gets the WebRTC guard before its own scripts run; workers have no peer connections, and refuse both.
+    enable.push(cdp.send('Runtime.addBinding', { name: '__teapilotNotice' }, sessionId), cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: webrtcGuard(this.webrtc) }, sessionId));
     await Promise.all(enable.map(step => step.catch(() => undefined)));
     await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId).catch(() => undefined);
     if (!main) await cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId).catch(() => undefined);
@@ -211,9 +215,10 @@ export class PageSession {
       if (sessionId === this.page && !frame.parentId) this.url = frame.url;
     });
     cdp.on('Runtime.bindingCalled', (params, sessionId) => {
-      if (sessionId !== this.page) return;
+      if (!ours(sessionId)) return;
       const { name, payload, executionContextId } = params as { name: string; payload: string; executionContextId: number };
-      if (name === '__teapilotInput') void this.input(payload, executionContextId);
+      if (name === '__teapilotInput' && sessionId === this.page) void this.input(payload, executionContextId);
+      if (name === '__teapilotNotice') this.notice(payload);
     });
   }
 
@@ -234,6 +239,16 @@ export class PageSession {
   private failure(text: string): void { if (!this.events.failed.includes(text) && this.events.failed.length < 30) this.events.failed.push(text); }
   private refuse(url: string, reason: string): void { if (!this.events.refused.some(entry => entry.url === url) && this.events.refused.length < 30) this.events.refused.push({ url, reason }); }
   private settled(requestId: string): void { this.loading.delete(requestId); }
+  private get webrtc(): boolean { return this.options.webrtc !== false; }
+  /** What the WebRTC guard reports, listed with the page's refused requests. */
+  private notice(payload: string): void {
+    let kind: unknown, detail: unknown;
+    try { ({ kind, detail } = JSON.parse(payload) as { kind?: unknown; detail?: unknown }); } catch { return; }
+    const where = String(detail ?? '').slice(0, 100);
+    if (kind === 'off') this.refuse('webrtc', 'direct (peer-to-peer) connections are off in this browser (PAGE_WEBRTC=off), whatever the network');
+    else if (kind === 'candidate') this.refuse(`webrtc ${where}`, 'private and local addresses are never reached; a peer there can still connect from its side');
+    else if (kind === 'server') this.refuse(`webrtc server ${where}`, 'private and local addresses are never reached');
+  }
   /** Whether the host or the tab refused a request to this URL's host, which the report lists with its reason. */
   private wasRefused(url: string): boolean {
     let host: string;

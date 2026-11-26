@@ -177,6 +177,15 @@ missing();
   expect(textOf(await view!.execute('6', { path: '.', save: '../outside.png' }))).toContain('save writes into the workspace');
   expect(textOf(await view!.execute('7', { path: 'http://192.168.0.1/' }))).toContain('not opened');
 
+  // Direct connections are allowed, but not to private addresses: those candidates and servers are dropped and reported.
+  const rtc = textOf(await act!.execute('9', { script: `const pc = new RTCPeerConnection({ iceServers: [{ urls: 'turn:192.168.1.2:3478', username: 'u', credential: 'c' }, { urls: 'stun:stun.example.com' }] });
+    pc.createDataChannel('x'); await pc.setLocalDescription(await pc.createOffer());
+    await pc.addIceCandidate({ candidate: 'candidate:1 1 udp 2122260223 10.0.0.9 5000 typ host', sdpMid: '0', sdpMLineIndex: 0 });
+    return pc.getConfiguration().iceServers.length;`, screenshot: false }));
+  expect(rtc).toContain('script returned: 1');
+  expect(rtc).toContain('refused webrtc server 192.168.1.2: private and local addresses are never reached');
+  expect(rtc).toContain('refused webrtc 10.0.0.9: private and local addresses are never reached');
+
   if (!ffmpeg) return;
   const recorded = textOf(await act!.execute('8', { script: "for (let i = 0; i < 3; i++) { await press('ArrowUp'); await sleep(100); }", save: 'clips/count.webp' }));
   expect(recorded).toContain('saved the recording as clips/count.webp');

@@ -299,7 +299,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     // A browser for the pages the session's files make, served from the same root its file tools work in.
     const pagePolicy = ownFiles ? ownPolicy : repository ? policy : undefined;
     const browser = pagePolicy && model.toolCalling && !input.side ? await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin) : undefined;
-    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, changed: ownFiles ? reconcile : undefined }));
+    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc }));
     if (scratch && model.toolCalling) setup.systemPrompt += '\n' + scratchPrompt(scratch, ownFiles && workspaceFolder !== undefined && within(workspaceFolder, scratch.folder));
     if (config.test?.fixture && model.toolCalling) setup.tools.push(fixtureTool(config.test.fixture, () => telemetry.event('fixture_invocation', { tool: config.test!.fixture!.name, attempt: input.attempt ?? 0 })));
     if (task && model.toolCalling && !input.side && !input.casual) setup.tools.push(...taskTools(task, actor));

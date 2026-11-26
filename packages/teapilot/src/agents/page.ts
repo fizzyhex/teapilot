@@ -24,6 +24,8 @@ export interface PageToolOptions {
   scratch?: string;
   /** Hears of each file the tools save, so the workspace's list of files keeps up. */
   changed?: () => Promise<unknown>;
+  /** Whether pages may make direct (peer-to-peer) connections, kept off private addresses: PAGE_WEBRTC. */
+  webrtc?: boolean;
   /** Overrides for tests. */
   run?: Runner; address?: AddressPolicy;
 }
@@ -73,7 +75,7 @@ function tabFor(options: PageToolOptions): Open {
       tabs.delete(oldest); clearTimeout(entry.timer); void entry.session.stop();
     }
     const name = `teapilot-page-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
-    open = { key, root: options.policy.root, shots: new Map(), diffs: 0, session: new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run }) };
+    open = { key, root: options.policy.root, shots: new Map(), diffs: 0, session: new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc }) };
     tabs.set(key, open);
   }
   keep(open);
@@ -257,7 +259,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
  */
 export async function previewPage(options: Omit<PageToolOptions, 'vision' | 'changed'>, page: string): Promise<{ png: Buffer; title: string; problems: string[] }> {
   const name = `teapilot-preview-${createHash('sha256').update(options.scratch ?? options.policy.root).digest('hex').slice(0, 12)}`;
-  const session = new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run });
+  const session = new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc });
   try {
     await session.ensure();
     const loaded = await session.navigate(`${session.host.origin}/${page.split('/').map(encodeURIComponent).join('/')}`, viewportOf('desktop')!);
