@@ -5,7 +5,7 @@ import type { IncomingMessage } from './access.js';
 import type { SideAnswer } from './aside-store.js';
 import type { CardButton, CardControls, DiscordTransport } from './bridge.js';
 import { browseGone, browseModal, browseModalPrefix, browsePrefix, browseRows, browseSubmit, type BrowseAction, type BrowseSession, type WorkspaceBrowser } from './browse.js';
-import { attachmentOption, commandDefinitions, commandText, interactionLifetimeMs, pasteCommand, promptAttachments, promptCommand, promptSetup, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptSetup } from './commands.js';
+import { attachmentOption, commandDefinitions, commandText, interactionLifetimeMs, pageOption, pasteCommand, previewCommand, promptAttachments, promptCommand, promptSetup, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptSetup } from './commands.js';
 import { isAside } from '../chat.js';
 import type { Permission } from '../execution/grants.js';
 import { grantPrefix, grantsGone, grantView, type GrantPanel } from './grants-panel.js';
@@ -26,6 +26,8 @@ const replyChainDepth = 10;
 const replyChainBudgetMs = 1500;
 const replyChainMessageChars = 2000;
 const editFilePrefix = 'teapilot:edit-file:';
+/** The button on a /preview message, which gives whoever presses it a live link to the page. */
+const openSitePrefix = 'teapilot:open-site:';
 /** The fields teapilot reads from a message in a raw Gateway payload. */
 interface RawMessage { author?: { username?: string }; content?: string; message_reference?: { type?: number; message_id?: string } }
 
@@ -56,6 +58,8 @@ export interface GatewayCommand extends IncomingMessage {
   browse(text: string, browser: WorkspaceBrowser, dir: string, conversation: string): Promise<void>;
   /** Instead of `respond()`: posts `panel` for everyone here without notifying anyone; each press repaints it. */
   grants(panel: GrantPanel): Promise<void>;
+  /** Instead of `respond()`, for /preview: posts `text` and the screenshot for everyone, with a button for a live link; returns its message. */
+  preview(text: string, image: { name: string; data: Buffer }, link: boolean): Promise<string | undefined>;
   /** teapilot cannot post here, so /reply and /prompt answer through their interactions, one person or collab at a time. */
   oneShot: boolean;
 }
@@ -106,6 +110,8 @@ export interface GatewayHandlers {
   openBrowser?(channelId: string, messageId: string, user: { id: string; name: string }): string | undefined;
   openEditorForMessage?(messageId: string, user: { id: string; name: string }): string | null | undefined;
   bindFileReply?(messageId: string, conversation: string, path: string, user: { id: string; name: string }): void;
+  /** A live link to the web page a message shows; null when it showed one that is gone, undefined when it shows none. */
+  openSiteForMessage?(messageId: string): string | null | undefined;
   message(message: GatewayMessage): void;
   command(command: GatewayCommand): void;
   complete?(completion: GatewayCompletion): void;
@@ -752,9 +758,15 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     if (interaction.isMessageContextMenuCommand() && interaction.commandName === browserMenu) {
       const user = { id: interaction.user.id, name: interaction.user.username };
       const editorUrl = handlers.openEditorForMessage?.(interaction.targetMessage.id, user);
-      const url = editorUrl === null ? undefined : editorUrl
+      const siteUrl = editorUrl === undefined ? handlers.openSiteForMessage?.(interaction.targetMessage.id) : undefined;
+      const url = editorUrl === null || siteUrl === null ? undefined : editorUrl ?? siteUrl
         ?? (interaction.targetMessage.author.id === client.user?.id ? handlers.openBrowser?.(interaction.channelId, interaction.targetMessage.id, user) : undefined);
       await interaction.reply({ content: browserLink(url), flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
+      return;
+    }
+    if (interaction.isButton() && interaction.customId.startsWith(openSitePrefix)) {
+      const url = handlers.openSiteForMessage?.(interaction.message?.id);
+      await interaction.reply({ content: url ? browserLink(url) : 'this page is no longer available.', flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
       return;
     }
     if (interaction.isButton() && interaction.customId.startsWith(editFilePrefix)) {
@@ -773,15 +785,19 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     if (interaction.isChatInputCommand()) {
       const self = client.user;
       const channel = interaction.channel;
-      const argument = interaction.options.getString('value') ?? interaction.options.getString('name') ?? interaction.options.getString(treeOption) ?? interaction.options.getString('target');
+      const argument = interaction.options.getString('value') ?? interaction.options.getString('name') ?? interaction.options.getString(treeOption) ?? interaction.options.getString('target') ?? interaction.options.getString(pageOption);
       const text = commandText(interaction.commandName, interaction.options.getSubcommand(false), argument, interaction.options.getString('scope'));
       const deferredSkills = interaction.commandName === 'skills';
       if (deferredSkills) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      // A preview loads the page in a browser, which can outlast Discord's 3 seconds; it is posted for everyone.
+      const deferredPreview = interaction.commandName === previewCommand;
+      if (deferredPreview) await interaction.deferReply().catch(noop);
       let answered = false;
       const respond = async (note?: string) => {
         if (answered) { if (note) await interaction.followUp({ content: note, flags: MessageFlags.Ephemeral }); return; }
         answered = true;
         if (deferredSkills) { if (note) await interaction.editReply({ content: note }); else await interaction.deleteReply(); }
+        else if (deferredPreview) { await interaction.deleteReply(); if (note) await interaction.followUp({ content: note, flags: MessageFlags.Ephemeral }); }
         else if (note) await interaction.reply({ content: note, flags: MessageFlags.Ephemeral });
         else { await interaction.deferReply({ flags: MessageFlags.Ephemeral }); await interaction.deleteReply(); }
       };
@@ -812,6 +828,14 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
           if (browsing.size > cardLimit) browsing.delete(browsing.keys().next().value!);
           await interaction.reply({ content: text, components: browseRows(nonce) as unknown as BaseMessageOptions['components'], flags: MessageFlags.Ephemeral, ...quiet })
             .catch(error => log(`Discord: ${error instanceof Error ? error.message : String(error)}`));
+        },
+        preview: async (text, image, link) => {
+          if (answered) throw new Error('This interaction was already answered.');
+          answered = true;
+          const message = await interaction.editReply({ content: text, files: attachments([image]), ...quiet,
+            components: link ? [new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId(`${openSitePrefix}open`).setLabel('open site').setStyle(ButtonStyle.Primary))] : [] })
+            .catch(error => { log(`Discord: ${error instanceof Error ? error.message : String(error)}`); return undefined; });
+          return message?.id;
         },
         grants: async panel => {
           if (answered) throw new Error('This interaction was already answered.');

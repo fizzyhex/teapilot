@@ -1,0 +1,185 @@
+import { afterAll, afterEach, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { createServer, request, type Server } from 'node:http';
+import { connect } from 'node:net';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { ExecutionPolicy } from '../src/execution/policy.js';
+import { canvasLibrary, encode } from '../src/discord/images.js';
+import { closePages, pageTools } from '../src/agents/page.js';
+import { pickTip } from '../src/agents/tips.js';
+import { findAgentBrowser } from '../src/web/agent-browser.js';
+import { isPublicAddress } from '../src/web/policy.js';
+import { diffScreens } from '../src/web/page/diff.js';
+import { PageHost } from '../src/web/page/host.js';
+import { keyEvent, modifierBits } from '../src/web/page/input.js';
+import { viewportOf } from '../src/web/page/session.js';
+import { lastViewed } from '../src/web/page/viewed.js';
+import { fixture } from './helpers.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+afterAll(() => closePages());
+
+// "public.test" stands in for a public host: it resolves to a loopback server the policy is told to allow.
+const testPolicy = (upstream: number) => ({
+  lookup: async (host: string) => host === 'private.test' ? [{ address: '10.0.0.5', family: 4 }] : [{ address: '127.0.0.1', family: 4 }],
+  allowAddress: (address: string) => address === '127.0.0.1' || isPublicAddress(address),
+  allowPort: (port: string) => port === String(upstream),
+});
+
+async function upstreamServer(): Promise<{ server: Server; port: number; seen: string[] }> {
+  const seen: string[] = [];
+  const server = createServer((req, res) => { seen.push(`${req.method} ${req.url}`); res.end('upstream'); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => new Promise(resolve => server.close(() => resolve())));
+  return { server, port: (server.address() as { port: number }).port, seen };
+}
+
+/** One request through the host, in the absolute form a browser sends a proxy. */
+function viaProxy(host: PageHost, url: string, method = 'GET'): Promise<{ status: number; body: string }> {
+  const proxy = new URL(host.origin);
+  return new Promise((resolve, reject) => {
+    const req = request({ host: proxy.hostname, port: proxy.port, method, path: url, headers: { host: new URL(url).host } }, res => {
+      let body = ''; res.on('data', chunk => body += chunk); res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on('error', reject); req.end();
+  });
+}
+
+async function startHost(files: Record<string, string>, upstream: number): Promise<PageHost> {
+  const host = new PageHost(async path => {
+    const name = path || 'index.html';
+    return name in files ? { name, data: Buffer.from(files[name]!) } : undefined;
+  }, testPolicy(upstream));
+  await host.start();
+  cleanups.push(() => host.close());
+  return host;
+}
+
+it('serves the site at its own origin and passes reading requests to public hosts only', async () => {
+  const { port, seen } = await upstreamServer();
+  const host = await startHost({ 'index.html': '<h1>hi</h1>', 'app/main.js': 'x()' }, port);
+  expect(await viaProxy(host, `${host.origin}/`)).toEqual({ status: 200, body: '<h1>hi</h1>' });
+  expect((await viaProxy(host, `${host.origin}/app/main.js`)).body).toBe('x()');
+  expect((await viaProxy(host, `${host.origin}/missing.css`)).status).toBe(404);
+  expect((await viaProxy(host, `${host.origin}/../secret`)).status).toBe(404);
+  expect((await viaProxy(host, `${host.origin}/form`, 'POST')).status).toBe(405);
+
+  expect(await viaProxy(host, `http://public.test:${port}/lib.js`)).toEqual({ status: 200, body: 'upstream' });
+  expect((await viaProxy(host, `http://public.test:${port}/collect`, 'POST')).status).toBe(403);
+  expect((await viaProxy(host, 'http://private.test/')).status).toBe(403);
+  expect((await viaProxy(host, 'http://localhost:9999/')).status).toBe(403);
+  expect(seen).toEqual(['GET /lib.js']);
+  expect(host.takeRefused().map(entry => entry.url)).toEqual([`POST ${host.origin}/form`, `POST http://public.test:${port}/collect`, 'http://private.test/', 'http://localhost:9999/']);
+});
+
+it('tunnels to public hosts and refuses tunnels to private ones', async () => {
+  const { port } = await upstreamServer();
+  const host = await startHost({}, port);
+  const tunnel = (authority: string) => new Promise<string>((resolve, reject) => {
+    const socket = connect(Number(new URL(host.origin).port), '127.0.0.1', () => socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`));
+    socket.once('data', chunk => { resolve(chunk.toString().split('\r\n')[0]!); socket.destroy(); });
+    socket.on('error', reject);
+  });
+  expect(await tunnel(`public.test:${port}`)).toBe('HTTP/1.1 200 Connection Established');
+  expect(await tunnel('private.test:443')).toBe('HTTP/1.1 403 Forbidden');
+  expect(await tunnel('public.test:22')).toBe('HTTP/1.1 403 Forbidden');
+});
+
+it('names keys as Chrome dispatches them', () => {
+  expect(keyEvent('ArrowUp')).toEqual({ key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+  expect(keyEvent('Space')).toEqual({ key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' });
+  expect(keyEvent('a')).toEqual({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a' });
+  expect(keyEvent('7')?.code).toBe('Digit7');
+  expect(keyEvent('Enter')?.text).toBe('\r');
+  expect(keyEvent('Bogus')).toBeUndefined();
+  expect(modifierBits(['Shift', 'Ctrl'])).toBe(10);
+});
+
+it('reads viewports as presets or sizes', () => {
+  expect(viewportOf(undefined)?.name).toBe('desktop');
+  expect(viewportOf('Mobile')).toMatchObject({ width: 390, mobile: true });
+  expect(viewportOf('1440x900')).toMatchObject({ width: 1440, height: 900, mobile: false });
+  expect(viewportOf('99999x2')).toBeUndefined();
+  expect(viewportOf('huge')).toBeUndefined();
+});
+
+it('measures what changed between two screenshots', async () => {
+  const { createCanvas } = await canvasLibrary();
+  const draw = async (box?: [number, number, number, number]) => {
+    const canvas = createCanvas(100, 50), context = canvas.getContext('2d');
+    context.fillStyle = '#fff'; context.fillRect(0, 0, 100, 50);
+    if (box) { context.fillStyle = '#000'; context.fillRect(...box); }
+    return encode(canvas, 'png');
+  };
+  const blank = await draw();
+  expect(await diffScreens(blank, await draw())).toEqual({ changed: 0 });
+  const diff = await diffScreens(blank, await draw([10, 20, 30, 10]));
+  expect(diff.changed).toBeCloseTo(300 / 5000);
+  expect(diff.box).toEqual({ x: 10, y: 20, width: 30, height: 10 });
+  expect(diff.image?.length).toBeGreaterThan(0);
+  const other = createCanvas(80, 50);
+  expect((await diffScreens(blank, await encode(other, 'png'))).resized).toEqual({ from: '100×50', to: '80×50' });
+});
+
+it('tips about page_view after a page is written, once page tools are there', () => {
+  const call = { tool: 'write', path: 'site/index.html', succeeded: true, scratch: false, pressure: false };
+  expect(pickTip({ ...call, tools: new Set(['write', 'page_view']) }, () => false)?.name).toBe('checkPage');
+  expect(pickTip({ ...call, tools: new Set(['write']) }, () => false)).toBeUndefined();
+  expect(pickTip({ ...call, path: 'main.py', tools: new Set(['write', 'page_view']) }, () => false)).toBeUndefined();
+});
+
+// The rest drives a real browser: it runs where agent-browser and Chrome are installed.
+const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
+const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+it.skipIf(!bin)('views a workspace page, runs scripts with real input and reports what went wrong', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  const scratch = join(f.cwd, '.scratch');
+  await mkdir(scratch, { recursive: true });
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><title>counter</title><link rel="stylesheet" href="/gone.css">
+<h1>count <span id="n">0</span></h1><button id="reset">reset</button>
+<script>
+addEventListener('keydown', event => { if (event.isTrusted && event.key === 'ArrowUp') n.textContent = +n.textContent + 1; });
+reset.onclick = () => { n.textContent = 0; };
+console.warn('warming up');
+fetch('/api', { method: 'POST' }).catch(() => {});
+missing();
+</script>`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  let changed = 0;
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: false, scratch, changed: async () => { changed++; } });
+  const textOf = (result: { content: Array<{ type: string; text?: string }> }) => result.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+
+  const viewed = textOf(await view!.execute('1', { path: '.' }));
+  expect(viewed).toContain('"counter"');
+  expect(viewed).toMatch(/ReferenceError: missing is not defined/);
+  expect(viewed).toContain('[warn] warming up');
+  expect(viewed).toContain('404 GET /gone.css');
+  expect(viewed).toContain('refused POST /api');
+  expect(viewed).toMatch(/outline:[\s\S]*heading "count 0"/);
+  expect(lastViewed(f.cwd)?.path).toBe('index.html');
+
+  const pressed = textOf(await act!.execute('2', { script: "await press('ArrowUp'); await press('Up'); return $('#n').textContent", save: 'shots/after.png' }));
+  expect(pressed).toContain('script returned: 2');
+  expect(pressed).toContain('saved the screenshot as shots/after.png');
+  expect((await readFile(join(f.cwd, 'shots/after.png'))).subarray(1, 4).toString()).toBe('PNG');
+  expect(changed).toBe(1);
+
+  const clicked = textOf(await act!.execute('3', { script: "await click('#reset'); return $('#n').textContent", screenshot: true }));
+  expect(clicked).toContain('script returned: 0');
+  expect(clicked).toMatch(/since your last look: .* changed/);
+  expect(textOf(await act!.execute('4', { script: "await click('#nothing-here')" }))).toMatch(/script threw: Error: no element matches #nothing-here\n.*script line 1/);
+
+  expect(textOf(await view!.execute('5', { path: 'nope.html' }))).toContain('no file "nope.html"');
+  expect(textOf(await view!.execute('6', { path: '.', save: '../outside.png' }))).toContain('save writes into the workspace');
+  expect(textOf(await view!.execute('7', { path: 'http://192.168.0.1/' }))).toContain('not opened');
+
+  if (!ffmpeg) return;
+  const recorded = textOf(await act!.execute('8', { script: "for (let i = 0; i < 3; i++) { await press('ArrowUp'); await sleep(100); }", save: 'clips/count.webp' }));
+  expect(recorded).toContain('saved the recording as clips/count.webp');
+  const webp = await readFile(join(f.cwd, 'clips/count.webp'));
+  expect([webp.subarray(0, 4).toString(), webp.subarray(8, 12).toString(), webp.includes(Buffer.from('ANIM'))]).toEqual(['RIFF', 'WEBP', true]);
+});

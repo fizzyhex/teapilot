@@ -115,7 +115,7 @@ export interface ConversationOptions {
 /** Image types Discord shows in a gallery or thumbnail. */
 const shown = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
-const discordHelp ='`/stop` - cancel the running turn\n`/skills` - choose repository sets or individual skills; save conversation, personal or global choices\n`/convo clear` - clear the context window; the workspace keeps its files\n`/convo grants` - see and change what teapilot may do here\n`/workspace clear|name|tree` - delete, name or list the workspace\'s files\n`/new` - clear both\n`/btw` - ask a question without polluting the context window.\n`/plan` - get an implementation plan to discuss before anything is changed.\n`/rfc` - get a design proposal to discuss before anything is changed.';
+const discordHelp ='`/stop` - cancel the running turn\n`/skills` - choose repository sets or individual skills; save conversation, personal or global choices\n`/convo clear` - clear the context window; the workspace keeps its files\n`/convo grants` - see and change what teapilot may do here\n`/workspace clear|name|tree` - delete, name or list the workspace\'s files\n`/preview` - screenshot the web page teapilot made, with a link to open it\n`/new` - clear both\n`/btw` - ask a question without polluting the context window.\n`/plan` - get an implementation plan to discuss before anything is changed.\n`/rfc` - get a design proposal to discuss before anything is changed.';
 
 /** One Discord conversation driving one teapilot session with its own history and grants. */
 export class Conversation {

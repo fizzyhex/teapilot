@@ -69,6 +69,8 @@ Messages sent during a turn are queued as your next message. Long answers are sp
 
 Files you attach to a message (up to 5, 10 MB each) stay in the conversation's workspace. There teapilot runs sandboxed commands (ffmpeg, ImageMagick, pandoc, yt-dlp, Python with Pillow and numpy, Node) to convert or edit them, can run an attached app, and sends files back as attachments. Installing a package asks an operator first. `teapilot doctor` shows whether the sandbox is ready and offers to install pandoc and the Python packages. Files on messages answered through the Reply menu are ignored.
 
+When agent-browser is installed (`teapilot setup` offers it), teapilot checks web pages it builds in a real browser. `/preview` posts a screenshot of the page it last looked at, or of `page:` another one, with an **open site** button. That button, or **Apps → Open In Browser** on an answer that checked a page, gives you a private link to the live page for 12 hours. It needs the same setup as [browser play](#playing-in-a-browser).
+
 ## Interactive apps
 
 Ask for a game, poll or quiz and teapilot posts one message with buttons, menus and forms that it updates in place. Anyone in the channel can use it unless you say who it is for. Apps survive restarts and end after a day without activity.

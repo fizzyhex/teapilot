@@ -1,7 +1,7 @@
 import type { Config } from '../config.js';
 import { READS_SPENT } from '../routing/escalation.js';
 import { searchQuery } from '../search.js';
-import { agentBrowserRead, findAgentBrowser, withMirror, type Runner } from './agent-browser.js';
+import { agentBrowserRead, forgetAgentBrowser, locateAgentBrowser, withMirror, type Runner } from './agent-browser.js';
 import { guardedGet, type FetchLimits } from './fetch.js';
 import { bound, decode, extractHtml, extractText, htmlTypes, textTypes, type Extracted } from './extract.js';
 import { checkUrl, type AddressPolicy } from './policy.js';
@@ -14,8 +14,6 @@ interface Document extends Extracted { url: string; via: 'agent-browser' | 'buil
 // Pages read recently, shared across requests so a research turn and the turn that uses it read once.
 const cache = new Map<string, { document: Document; at: number }>();
 const CACHE_ENTRIES = 32, CACHE_MS = 10 * 60 * 1000;
-// Whether agent-browser was found, per state directory and setting, so it is looked up once per process.
-const located = new Map<string, Promise<string | undefined>>();
 
 /** Scheme, fragment, a trailing slash and percent-encoding don't make a different page for the seen-URL rule. */
 const key = (url: URL) => `${url.host}${unescaped(url.pathname).replace(/(.)\/$/, '$1')}${url.search}`;
@@ -117,11 +115,7 @@ export class WebController {
     return { ...builtin, url: page.url, via: 'built-in' };
   }
 
-  private agentBrowser(): Promise<string | undefined> {
-    const id = `${this.config.stateDir}\n${this.settings.agentBrowserBin ?? ''}`;
-    if (!located.has(id)) located.set(id, findAgentBrowser(this.config.stateDir, this.settings.agentBrowserBin).catch(() => undefined));
-    return located.get(id)!;
-  }
+  private agentBrowser(): Promise<string | undefined> { return locateAgentBrowser(this.config.stateDir, this.settings.agentBrowserBin); }
 }
 
 function cached(url: URL): Document | undefined {
@@ -134,4 +128,4 @@ function store(url: URL, document: Document): void {
   while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
 }
 /** For tests: forget cached pages and located binaries. */
-export function resetWebCaches(): void { cache.clear(); located.clear(); }
+export function resetWebCaches(): void { cache.clear(); forgetAgentBrowser(); }

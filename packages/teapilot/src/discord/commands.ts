@@ -32,6 +32,9 @@ export const resendMenu = 'repost this!';
 /** Copies an answer or an app, which /paste then posts in another channel. */
 export const shareMenu = 'Share';
 export const pasteCommand = 'paste';
+/** A screenshot of the conversation's web page, with a button for a live link to it. */
+export const previewCommand = 'preview';
+export const pageOption = 'page';
 
 const value = (description: string, values: readonly string[]): Option =>
   ({ type: 3, name: 'value', description, required: true, choices: values.map(item => ({ name: item, value: item })) });
@@ -107,6 +110,9 @@ export const commandDefinitions: CommandDefinition[] = [
     ],
     ...everywhere,
   },
+  { name: previewCommand, description: 'Show the web page this conversation made, with a link to open it', options: [
+    { type: 3, name: pageOption, description: 'A page in the workspace (default: the one teapilot last looked at, or index.html)', required: false },
+  ], ...everywhere },
   { name: 'new', description: 'Clear the conversation and the workspace', ...everywhere },
   { name: 'stop', description: 'Cancel the running turn', ...everywhere },
   { name: 'help', description: 'Show teapilot commands' },
@@ -130,6 +136,7 @@ export function commandText(name: string, subcommandName?: string | null, argume
     if (!chosen) return undefined;
     return [`/${name}`, chosen.name, ...(argument ? [argument] : []), ...(name === 'skills' && scope ? [scope] : [])].join(' ');
   }
+  if (name === previewCommand) return argument ? `/${name} ${argument}` : `/${name}`;
   return definition.options ? (argument ? `/${name} ${argument}` : undefined) : `/${name}`;
 }
 

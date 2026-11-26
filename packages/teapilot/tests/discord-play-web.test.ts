@@ -219,3 +219,19 @@ it('expires unused launch tickets and established browser sessions', async () =>
   clock.mockReturnValue(now + 25 * 60 * 60_000);
   expect((await fetch(`${web.origin}/session/${record.id}`, { headers: { Cookie: cookie } })).status).toBe(401);
 });
+
+it('links to workspace pages under its own sandbox policy, not the play pages\' strict one', async () => {
+  const { web, workspace } = await setup();
+  await workspace.saveAt('conversation', 'site/index.html', Buffer.from('<script>console.log(1)</script>'), 'teapilot');
+  expect(web.siteLink('conversation', 'missing.html')).toBeUndefined();
+  web.bindSiteMessage('answer', 'conversation', 'site');
+  expect(web.siteForMessage('other')).toBeUndefined();
+  const link = web.siteForMessage('answer')!;
+  expect(link.startsWith(`${web.origin}/site/`)).toBe(true);
+  const page = await fetch(link);
+  expect(page.status).toBe(200);
+  expect(page.headers.get('content-security-policy')).toMatch(/^sandbox allow-scripts/);
+  expect(await page.text()).toContain('console.log(1)');
+  // The play pages keep their own policy.
+  expect((await fetch(`${web.origin}/app.js`)).headers.get('content-security-policy')).toContain("script-src 'self'");
+});

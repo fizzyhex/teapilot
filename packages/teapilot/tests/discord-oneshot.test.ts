@@ -55,6 +55,7 @@ async function oneShots() {
   const command = (authorId: string, text: string, oneShot = true, channelId = 'channel') => new Promise<string | undefined>(resolve => handlers!.command({
     authorId, authorIsBot: false, guildId: channelId.startsWith('dm-') ? undefined : 'guild', channelId, ownThread: false, mentionsBot: false, text, oneShot, respond: async note => resolve(note),
     browse: async text => resolve(text),
+    preview: async text => { resolve(text); return undefined; },
     grants: async panel => { panels.push(panel); resolve(grantView(panel).content); },
     choose: async note => { notes.push(note); return { choice: pick, settle: async settled => { notes.push(settled); resolve(settled); }, transport: () => transport }; },
   }));

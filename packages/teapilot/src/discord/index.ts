@@ -33,6 +33,10 @@ import { StatusPresence } from './presence.js';
 import { configureDiscord, discordStatus, removeDiscord } from './setup.js';
 import { readDiscordSettings, type DiscordSettings } from './settings.js';
 import { SkillStore } from '../skills/store.js';
+import { previewPage } from '../agents/page.js';
+import { ExecutionPolicy } from '../execution/policy.js';
+import { locateAgentBrowser } from '../web/agent-browser.js';
+import { lastViewed } from '../web/page/viewed.js';
 import { skillCache } from '../skills/cache.js';
 
 export const discordActions = ['setup', 'start', 'status', 'remove'] as const;
@@ -178,6 +182,35 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       skillStore.forget(historyKey);
     });
   };
+  /** When each conversation last answered, so an answer is tied to a page only if that turn looked at one. */
+  const answeredAt = new Map<string, number>();
+  /** Open In Browser on an answer opens the page its turn last viewed in the workspace. */
+  const bindViewedPage = (historyKey: string, trail: Array<{ id: string }>) => {
+    const since = answeredAt.get(historyKey) ?? 0;
+    answeredAt.delete(historyKey); answeredAt.set(historyKey, Date.now());
+    while (answeredAt.size > 1000) answeredAt.delete(answeredAt.keys().next().value!);
+    const viewed = lastViewed(files.folder(historyKey));
+    if (!viewed || viewed.at <= since || !browserHost) return;
+    for (const posted of trail) browserHost.bindSiteMessage(posted.id, historyKey, viewed.path);
+  };
+  /** /preview: a screenshot of a page in the conversation's workspace, posted with a button for a live link to it. */
+  const previewSite = async (command: GatewayCommand, key: string, asked?: string) => {
+    const bin = await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin);
+    if (!bin) { await command.respond('previews need agent-browser and chrome. `teapilot setup` can install agent-browser.'); return; }
+    const page = (asked ?? lastViewed(files.folder(key))?.path ?? 'index.html').replace(/\\/g, '/').replace(/^\.?\/+/, '').replace(/\/+$/, '') || 'index.html';
+    const found = [page, `${page}/index.html`].find(name => files.safePath(key, name));
+    if (!found) { await command.respond(`no page \`${page}\` in this conversation's workspace. ask teapilot to make one, or name it: /preview page:site/index.html`); return; }
+    const scratch = files.scratch(key);
+    try {
+      const shot = await previewPage({ policy: new ExecutionPolicy(files.folder(key), config, async () => false, undefined, scratch, true), bin, stateDir: config.stateDir, scratch }, found);
+      const text = `**${shot.title || found}**${shot.title ? ` · \`${found}\`` : ''}${shot.problems.length ? `\n-# ${shot.problems.join(', ')}` : ''}`;
+      const id = await command.preview(text, { name: 'preview.png', data: shot.png }, Boolean(browserHost));
+      if (id) browserHost?.bindSiteMessage(id, key, found);
+    } catch (error) {
+      log(`${key}: preview failed: ${error instanceof Error ? error.message : String(error)}`);
+      await command.respond(`couldn't preview \`${found}\`: ${error instanceof Error ? error.message : 'the browser failed'}.`);
+    }
+  };
   const switchNote =
     'You already have your own conversation with teapilot in this channel. Joining the collab clears it; /collab fork later takes a copy of the collab as your own.';
 
@@ -202,7 +235,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       maxPromptChars: config.policy.limits.maxPromptChars,
       run: runTurn,
       onTurnEnd: options.onTurnEnd,
-      onAnswer: trail => clipboard.keep(trail),
+      onAnswer: trail => { clipboard.keep(trail); bindViewedPage(historyKey, trail); },
       extension: teachat && headlessTeachat(teachat, key),
       skills: {
         preferences: userId => skillStore.effective({ conversation: historyKey.startsWith('btw:') ? undefined : historyKey, userId, operator: !!userId && access.roleOf(userId) === 'operator' }),
@@ -385,6 +418,9 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       if ('note' in view) await command.respond(view.note); else await command.browse(view.text, browser, view.dir, key);
       return;
     }
+    // A preview works on the workspace alone, so it runs whether or not the conversation is answering.
+    const preview = key && /^\/preview(?:\s+([\s\S]+))?$/i.exec(command.text.trim());
+    if (preview) { await previewSite(command, key, preview[1]?.trim()); return; }
     if (command.text === '/convo grants') {
       if (!key) await command.respond(target ? 'no conversation here yet. send a message to start one.' : "you're not in a conversation with teapilot here.");
       else await command.grants(await grantPanelFor(key));
@@ -537,6 +573,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     paste: userId => allowed(userId) ? clipboard.paste(userId) : { note: 'You are not allowed to use teapilot.' },
     expand: id => pastes.find(id),
     openEditorForMessage: (messageId, user) => browserHost?.editFileMessage(messageId, user.id),
+    openSiteForMessage: messageId => browserHost?.siteForMessage(messageId),
     bindFileReply: (messageId, conversation, path, user) => browserHost?.bindFileReply(messageId, conversation, path, user.id),
     asides: { keep: answer => asides.keep(answer), find: id => asides.find(id), summarise: summariser({ config, root, access, queue, run, signal, skills: userId => skillStore.effective({ userId, operator: access.roleOf(userId) === 'operator' }) }) },
   }, log);

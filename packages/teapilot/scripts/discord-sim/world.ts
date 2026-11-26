@@ -430,6 +430,10 @@ export class World {
     if (control.type !== 2) throw new SimError(`${id} is a select; use select.`);
     if (typeof control.url === 'string') return `${person.name} opened ${control.url}; links never reach teapilot.`;
     const custom = String(control.custom_id);
+    if (custom.startsWith('teapilot:open-site:')) {
+      const url = this.handlers?.openSiteForMessage?.(message.id);
+      return `${person.name} pressed "open site". Private reply: ${url ? `open the page: ${url}` : 'this page is no longer available.'}`;
+    }
     if (custom.startsWith('teapilot:')) return this.answerApproval(person, message, custom.endsWith(':approve'));
     if (custom.startsWith(checkpointPrefix)) return this.pressCheckpoint(person, message, custom.split(':').at(-1) as CheckpointButton);
     if (custom.startsWith('teapilot-plan:')) return this.pressPlan(person, message, custom.slice('teapilot-plan:'.length) as PlanAction);
@@ -704,6 +708,14 @@ ${this.render(this.post(form.message.channel, bot.name, { content: note }, perso
           this.browsing.set(nonce, { browser, dir });
           note(content, browseRows(nonce));
           finish();
+        },
+        preview: async (content, image, link) => {
+          first();
+          const message = this.post(channel, bot.name, { content, files: [image],
+            components: link ? [{ type: 1, components: [{ type: 2, style: 1, label: 'open site', custom_id: 'teapilot:open-site:open' }] }] : [] });
+          seen.push(this.render(message));
+          finish();
+          return message.id;
         },
         grants: async panel => {
           first();

@@ -10,6 +10,7 @@ import { serveDiscord } from '../../src/discord/index.js';
 import { describe } from '../../src/discord/play/render.js';
 import { PlayStore } from '../../src/discord/play/store.js';
 import { toolsFolder } from '../../src/workspace/toolchain.js';
+import { findAgentBrowser } from '../../src/web/agent-browser.js';
 import type { DiscordSettings } from '../../src/discord/settings.js';
 import { SkippableClock } from './clock.js';
 import { channelId, people, SimError, World } from './world.js';
@@ -68,6 +69,9 @@ AccessStore.at(spec.state, settings.allowedUserIds, config.policy.permissions).a
 const store = new PlayStore(join(spec.state, 'discord-play'));
 // Workspace commands use the tools `teapilot doctor` installed for the profile (pandoc, Pillow); a copy, since they are read-only.
 if (existsSync(toolsFolder(config.stateDir))) cpSync(toolsFolder(config.stateDir), toolsFolder(spec.state), { recursive: true });
+// The profile's agent-browser, which reads pages and renders them, is used where it is rather than copied.
+const agentBrowser = await findAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin);
+if (agentBrowser) config.webReader = { ...config.webReader ?? { mode: 'auto' }, agentBrowserBin: agentBrowser };
 // Inference, telemetry, task snapshots, spending and run.lock must be isolated too, not just Discord stores.
 config.stateDir = spec.state;
 

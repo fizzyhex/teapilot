@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -50,6 +50,18 @@ export async function findAgentBrowser(stateDir: string, configured?: string, pa
   }
   return undefined;
 }
+// Whether agent-browser was found, per state directory and setting, so it is looked up once per process.
+const located = new Map<string, Promise<string | undefined>>();
+/** findAgentBrowser, remembered for the life of the process; undefined when there is none. */
+export function locateAgentBrowser(stateDir: string, configured?: string): Promise<string | undefined> {
+  const id = `${stateDir}
+${configured ?? ''}`;
+  if (!located.has(id)) located.set(id, findAgentBrowser(stateDir, configured).catch(() => undefined));
+  return located.get(id)!;
+}
+/** For tests: forget located binaries. */
+export function forgetAgentBrowser(): void { located.clear(); }
+
 async function native(path: string): Promise<string | undefined> {
   const real = await realpath(path).catch(() => undefined);
   if (!real) return undefined;
@@ -93,10 +105,44 @@ export async function withMirror<T>(page: MirrorPage, markdown: () => Promise<Mi
 
 export interface AgentBrowserResult { content: string; source?: string }
 export type Runner = (bin: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs: number }) => Promise<string>;
+/**
+ * Settles when the command exits, not when its output closes: the first command of a session starts agent-browser's
+ * daemon, which inherits the output pipe and holds it open for as long as it runs.
+ */
 export const runAgentBrowser: Runner = (bin, args, options) => new Promise((resolve, reject) => {
-  execFile(bin, args, { cwd: options.cwd, env: options.env, signal: options.signal, timeout: options.timeoutMs, windowsHide: true, shell: false, maxBuffer: 1024 * 1024 },
-    (error, stdout) => error && !stdout ? reject(error) : resolve(stdout));
+  const child = spawn(bin, args, { cwd: options.cwd, env: options.env, signal: options.signal, timeout: options.timeoutMs, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+  const chunks: Buffer[] = []; let size = 0;
+  child.stdout.on('data', (chunk: Buffer) => { size += chunk.length; if (size <= 1024 * 1024) chunks.push(chunk); });
+  child.on('error', error => { if (!size) reject(error); });
+  child.on('exit', () => {
+    const stdout = Buffer.concat(chunks).toString('utf8');
+    child.stdout.destroy();
+    if (stdout) resolve(stdout);
+    else reject(new Error(options.signal?.aborted ? 'aborted' : child.signalCode ? 'agent-browser timed out' : 'agent-browser exited without output'));
+  });
 });
+
+/** One agent-browser command's JSON answer: its data, or an error carrying agent-browser's own message. */
+export async function agentBrowserJson<T = Record<string, unknown>>(bin: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs: number; run?: Runner }): Promise<T> {
+  const stdout = await (options.run ?? runAgentBrowser)(bin, [...args, '--json'], options);
+  let parsed: { success?: boolean; data?: unknown; error?: unknown };
+  try { parsed = JSON.parse(stdout.trim().split('\n').at(-1) ?? ''); } catch { throw new Error('agent-browser returned output that is not JSON'); }
+  if (!parsed.success) throw new Error(String(parsed.error ?? 'agent-browser failed'));
+  return (parsed.data ?? {}) as T;
+}
+
+/** The environment agent-browser runs in: none of a person's own agent-browser settings or proxies apply. */
+export const agentBrowserEnvironment = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGENT_BROWSER_|(HTTPS?|ALL|NO)_PROXY$)/i.test(key)));
+
+/** The empty config file teapilot's agent-browser sessions load instead of a person's own. */
+export async function agentBrowserConfig(stateDir: string): Promise<string> {
+  const home = managedDirectory(stateDir);
+  await mkdir(home, { recursive: true });
+  const config = join(home, 'teapilot-config.json');
+  if (!await exists(config)) await writeFile(config, '{}\n');
+  return config;
+}
 
 /**
  * Reads a mirror URL with agent-browser. It runs in its own session and namespace with an empty config,
@@ -104,10 +150,8 @@ export const runAgentBrowser: Runner = (bin, args, options) => new Promise((reso
  */
 export async function agentBrowserRead(bin: string, url: string, stateDir: string, options: { signal?: AbortSignal; timeoutMs?: number; run?: Runner } = {}): Promise<AgentBrowserResult> {
   const home = managedDirectory(stateDir);
-  await mkdir(home, { recursive: true });
-  const config = join(home, 'teapilot-config.json');
-  if (!await exists(config)) await writeFile(config, '{}\n');
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGENT_BROWSER_|(HTTPS?|ALL|NO)_PROXY$)/i.test(key)));
+  const config = await agentBrowserConfig(stateDir);
+  const env = agentBrowserEnvironment();
   const timeoutMs = options.timeoutMs ?? 15_000;
   const stdout = await (options.run ?? runAgentBrowser)(bin, ['read', url, '--json', '--timeout', String(timeoutMs - 2000), '--session', 'teapilot', '--namespace', 'teapilot', '--idle-timeout', '2m', '--config', config],
     { cwd: home, env, signal: options.signal, timeoutMs });

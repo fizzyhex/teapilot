@@ -34,6 +34,10 @@ export const TIPS: readonly Tip[] = [
     when: call => changes(call) && extension(call.path) === 'py' && /^\s*(import|from)\s+discord\b/m.test(call.content ?? '')
       && (call.tools.has('request_capabilities') || [...call.tools].some(tool => tool.startsWith('play_'))),
   },
+  {
+    name: 'checkPage', content: '`page_view` shows the page in a real browser, with its errors; `page_act` runs js in it with real input. look before saying it works.',
+    when: call => changes(call) && ['html', 'htm', 'css'].includes(extension(call.path) ?? '') && call.tools.has('page_view'),
+  },
   { name: 'takeNotes', content: 'context is nearly full: keep only unresolved steps and source-backed findings in `task_state`; retrieve older evidence by ID rather than replaying transcripts.', when: call => call.pressure && call.tools.has('task_state') },
   { name: 'takeNotes', content: 'your context window is nearly full: maintain a brief `markdown` document for yourself to keep track of tasks, blockers and further work.', when: call => call.pressure && !call.tools.has('task_state') && call.tools.has('write') },
 ];

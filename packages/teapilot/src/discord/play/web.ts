@@ -8,6 +8,7 @@ import type { User } from '@teapilot/discord-play';
 import { publishPlay } from './funnel.js';
 import type { PlayRuntime } from './runtime.js';
 import { WorkspaceEditor } from './editor.js';
+import { WorkspaceSites } from './site.js';
 import type { WorkspaceStore } from '../../workspace/store.js';
 
 interface Grant { id: string; user: User; until: number }
@@ -18,6 +19,7 @@ const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javas
 export async function openPlayWeb(runtime: PlayRuntime, options: { funnel: boolean; log(text: string): void; port?: number; signal?: AbortSignal; assets?: string; workspace?: WorkspaceStore }) {
   const tickets = new Map<string, Grant>(), sessions = new Map<string, Grant>();
   const editor = options.workspace ? new WorkspaceEditor(options.workspace) : undefined;
+  const sites = options.workspace ? new WorkspaceSites(options.workspace) : undefined;
   const root = options.assets ?? resolve(dirname(fileURLToPath(import.meta.resolve('@teapilot/discord-play'))), '../dist/web');
   await access(resolve(root, 'index.html'));
   let origin = `http://localhost:${options.port ?? 2048}`;
@@ -34,6 +36,7 @@ export async function openPlayWeb(runtime: PlayRuntime, options: { funnel: boole
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     try {
       const url = new URL(req.url ?? '/', origin);
+      if (sites && await sites.handle(req, res)) return;
       if (editor && await editor.handle(req, res, origin)) return;
       if (req.method === 'POST' && url.pathname === '/launch') {
         if (req.headers.origin !== origin) { res.writeHead(403).end(); return; }
@@ -143,7 +146,15 @@ export async function openPlayWeb(runtime: PlayRuntime, options: { funnel: boole
       if (!editor?.hasFileMessage(message)) return undefined;
       return editor.launchForFileMessage(origin, message, user) ?? null;
     },
+    /** A live link to a web page in a conversation's workspace. */
+    siteLink(conversation: string, page: string): string | undefined { return sites?.link(origin, conversation, page); },
+    bindSiteMessage(message: string, conversation: string, page: string): void { sites?.bindMessage(message, conversation, page); },
+    /** Undefined when the message shows no page; null when it did but the page is gone. */
+    siteForMessage(message: string): string | null | undefined {
+      if (!sites?.hasMessage(message)) return undefined;
+      return sites.linkForMessage(origin, message) ?? null;
+    },
     get origin() { return origin; },
-    async close() { clearInterval(sweep); await stopFunnel?.(); tickets.clear(); sessions.clear(); editor?.close(); for (const ws of sockets.clients) ws.terminate(); sockets.close(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); },
+    async close() { clearInterval(sweep); await stopFunnel?.(); tickets.clear(); sessions.clear(); editor?.close(); sites?.close(); for (const ws of sockets.clients) ws.terminate(); sockets.close(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); },
   };
 }

@@ -40,7 +40,7 @@ export async function configureReader(config: Config, env: Record<string, string
   choices.push(['Built-in reader', async () => set('builtin', 'built-in reader')]);
   choices.push([`Keep current (${current})`, async () => `pages: ${current}`]);
   choices.push(['Turn page reading off', async () => set('off', 'page reading off')]);
-  ui.log('Page reading lets web research open pages from search results. Local and private network addresses are never read.');
+  ui.log('Page reading lets web research open pages from search results. With agent-browser, teapilot can also open the pages it builds in a browser to check them. Local and private network addresses are never read.');
   const choice = await ui.choose('Page reading · Optional', choices.map(([label]) => label), choices.length - 2);
   return await choices[choice]![1]();
 
