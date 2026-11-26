@@ -24,7 +24,7 @@ import { markWork } from './teachat/busy.js';
 import { directTier, effectiveProfile, modelFor, profileFor, thinkingFor } from './routing/execution.js';
 import { WebController } from './web/controller.js';
 import { RequestRecovery } from './agents/recovery.js';
-import { checkpointCard, checkpointDetails, continuation, Workflow, type CheckpointDecision, type CheckpointRecord, type HandoffReason } from './agents/checkpoint.js';
+import { checkpointCard, checkpointDetails, continuation, needsFreshContext, renewal, withoutCheckpointNotices, Workflow, type CheckpointDecision, type CheckpointRecord, type HandoffReason } from './agents/checkpoint.js';
 import { RequestAllowance, planningCallLimit, resolveToolBudget } from './agents/allowance.js';
 import { TaskStore } from './workspace/task.js';
 import { PlanStore, compactPlan, planNotice, planText } from './workspace/plan.js';
@@ -468,7 +468,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       };
       // Ends in a return, or a break that moves on to another tier; a failure handed off goes round again.
       for (;;) {
-        // Each checkpoint hands the request to a fresh orchestrator on the same tier, with renewed limits and no routing.
+        // Each checkpoint carries the request on, on the same tier, with renewed limits and no routing.
         for (;;) {
           previousTier = tier;
           check = previous.check;
@@ -481,7 +481,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
             searchDisabled = true;
             if (activePermissions.includes('web.search')) activePermissions.splice(activePermissions.indexOf('web.search'), 1);
           }
-          const record = flow && !request.signal?.aborted && !accessFailure ? previous.checkpoint ?? await forcedCheckpoint(flow, previous) : undefined;
+          const record: CheckpointRecord | undefined = flow && !request.signal?.aborted && !accessFailure ? previous.checkpoint ?? await forcedCheckpoint(flow, previous) : undefined;
           if (!record) break;
           const view: CheckpointView = { record, ...checkpointCard(record), details: checkpointDetails(record, flow!.path(record)) };
           dependencies.onEvent?.({ type: 'checkpoint', generation: record.generation, title: view.title, lines: view.lines, forced: record.host.forced });
@@ -498,7 +498,11 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           attempts++;
           models.push(modelFor(config, tier).id);
           dependencies.onEvent?.({ type: 'attempt_start', attempt: attempts, model: modelFor(config, tier).id, tier, checkpoint: record.generation });
-          previous = await attempt(continuation(record, false, searchDisabled ? ['web_search'] : []), undefined, record.host.skills);
+          const withdrawn = searchDisabled ? ['web_search'] : [];
+          // The orchestrator keeps its context, with its skills already in it, unless the context caused the handoff.
+          const kept: Resume | undefined = !needsFreshContext(record) && previous.resume ? { ...previous.resume, messages: withoutCheckpointNotices(previous.resume.messages) } : undefined;
+          await telemetry.event('checkpoint_context', { generation: record.generation, kept: Boolean(kept) });
+          previous = kept ? await attempt(renewal(record, withdrawn), kept) : await attempt(continuation(record, false, withdrawn), undefined, record.host.skills);
         }
         if (accessFailure) { const ended = await ending('approval_denied', accessFailure); if (ended) return ended; continue; }
         await telemetry.event('attempt_end', { decisionId: decision?.decision_id, capability: selected, success: previous.success, reason: previous.reason, stopped: previous.stopped, turns: previous.turns, toolCalls: previous.toolCalls, check: previous.check, ...(previous.success ? {} : { ending: previous.ending }) });

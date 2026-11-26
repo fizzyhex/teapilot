@@ -44,7 +44,7 @@ async function runWithContext(contextTokens: number, toolCalls = 2, readOnly = f
 }
 
 it('retains materially more newest raw evidence for a larger context, within the aggregate result window', async () => {
-  const small = await runWithContext(8192);
+  const small = await runWithContext(10_240);
   const large = await runWithContext(65_536);
   expect(small.result.success).toBe(true);
   expect(large.result.success).toBe(true);

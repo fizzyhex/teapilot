@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runHost, type CheckpointView } from '../src/host.js';
-import { checkpointCard, continuation, latest, taskwriteTool, workflowTasks, Workflow, type CheckpointDecision } from '../src/agents/checkpoint.js';
+import { checkpointCard, continuation, latest, needsFreshContext, renewal, taskwriteTool, workflowTasks, Workflow, type CheckpointDecision } from '../src/agents/checkpoint.js';
 import { completion, events, fixture, jev, mockServer, type Handler } from './helpers.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -259,10 +259,12 @@ describe('checkpoints through the host', () => {
     expect(result.attempts).toBe(2);
     expect(views).toHaveLength(1);
     expect(views[0]!.record.host.reason).toBe('missing_tool_call');
+    // A broken context is the cause here, so the next agent starts clean from the host's record.
+    expect(sent(bodies.find(body => generation(body)))).toContain('objective state (host-recorded)');
     expect(sent(bodies.find(body => generation(body)))).toContain('do not reconstruct or replay the missing call');
     expect(bodies).toHaveLength(4);
   });
-  it('hands off to a fresh orchestrator with the host facts first, without spending the window on the checkpoint', async () => {
+  it('renews limits in the same context, without spending the window on the checkpoint', async () => {
     const bodies: any[] = [];
     const f = await setup((body, req, res) => {
       if (req.url === '/jev') return jev(res, 'coder.normal');
@@ -285,12 +287,14 @@ describe('checkpoints through the host', () => {
     expect(result.attempts).toBe(2);
     expect(views).toHaveLength(1);
     expect(views[0]).toMatchObject({ title: 'checkpoint 1 · out of tool calls', record: { handoff: { next: 'summarise input.txt' }, host: { forced: false, last: { tool: 'read', ok: true } } } });
-    // The notice arrives with the tool, and the fresh orchestrator starts without the old one's messages.
+    // The notice arrives with the tool; the orchestrator then carries on from what it read, without the answered notice.
     const due = bodies.find(body => toolNames(body).includes('checkpoint'));
     expect(sent(due)).toContain('[checkpoint due] 3 tool calls left in this window');
-    const fresh = bodies.find(body => generation(body) === '1');
-    expect(sent(fresh)).not.toContain('[checkpoint due]');
-    expect(sent(fresh)).toContain("previous agent's handoff (guidance, not fact)");
+    const renewed = bodies.find(body => generation(body) === '1');
+    expect(sent(renewed)).not.toContain('[checkpoint due]');
+    expect(sent(renewed)).toContain('part 0');
+    expect(sent(renewed)).toContain('your next step: summarise input.txt');
+    expect(sent(renewed)).not.toContain('objective state (host-recorded)');
     expect(latest(f.scratch)).toMatchObject({ generation: 1, status: 'continued' });
     const tools = (await events(f.config)).filter(event => event.type === 'tool');
     expect(tools.map(event => event.name)).toEqual(['read', 'read', 'read', 'read', 'read']);
@@ -319,7 +323,7 @@ describe('checkpoints through the host', () => {
     expect((await events(f.config)).filter(event => event.type === 'tool' && event.name === 'read')).toHaveLength(8);
   });
 
-  it('starts the next orchestrator with the skills the last one loaded', async () => {
+  it('keeps the skills the orchestrator loaded, without loading them twice', async () => {
     const bodies: any[] = [];
     const f = await setup((body, req, res) => {
       if (req.url === '/jev') return jev(res, 'coder.normal');
@@ -335,9 +339,22 @@ describe('checkpoints through the host', () => {
     f.config.skills = { enabled: true, offline: true, directory };
     const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch }, { approve: async () => true, onCheckpoint: async () => ({ action: 'continue' }) });
     expect(result.success, JSON.stringify(result)).toBe(true);
-    const fresh = sent(bodies.find(body => generation(body)));
-    expect(fresh).toContain('skills carried over: example');
-    expect(fresh).toContain('fixture instructions');
+    const renewed = sent(bodies.find(body => generation(body)));
+    expect(renewed.match(/fixture instructions/g)).toHaveLength(1);
+  });
+
+  it('starts clean only when the context caused the handoff', async () => {
+    const flow = new Workflow('r', 3);
+    flow.skillLoaded('example');
+    const full = await flow.checkpoint({ reason: 'context', forced: false, attempts: 1, handoff: { status: 's', next: 'n' } });
+    expect(needsFreshContext(full)).toBe(true);
+    expect(continuation(full)).toContain('skills carried over: example');
+    for (const reason of ['tool_calls', 'time', 'model_calls', 'junior_calls', 'cancelled', 'search_unavailable'] as const)
+      expect(needsFreshContext(await flow.checkpoint({ reason, forced: true, attempts: 0 }))).toBe(false);
+    const steered = { ...await flow.checkpoint({ reason: 'search_unavailable', forced: true, attempts: 0 }), steer: 'use tabs' };
+    expect(renewal(steered, ['web_search'])).toContain('withdrawn for this request: web_search');
+    expect(renewal(steered)).toContain('the user steered at this checkpoint: use tabs');
+    expect(renewal(steered)).toContain('web search is unavailable');
   });
 
   it('passes a steer to the next orchestrator', async () => {

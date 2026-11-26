@@ -27,7 +27,7 @@ import { pastedEmoji, play, type PlayContext } from './play.js';
 import { workspace, type ConversationWorkspace } from './workspace.js';
 import { captureResult, fixtureTool, scratchPrompt, scratchTouched } from './scratchpad.js';
 import { pickTip, shownTips, tipText } from './tips.js';
-import { inventory, sessionTools, toolGuidelines } from './tools.js';
+import { inventory, purposeGuideline, purposeOf, sessionTools, toolGuidelines, withoutPurpose, withPurpose } from './tools.js';
 import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
 import { gitAuthor, hasRepository } from '../workspace/git.js';
 import { workspaceImages } from '../workspace/images.js';
@@ -312,6 +312,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (input.side) setup.tools = setup.tools.filter(tool => sideTools.has(tool.name));
     if (input.readOnly) setup.tools = planningTools(setup.tools);
     if (input.junior) setup.tools = juniorTools(setup.tools);
+    setup.tools = setup.tools.map(withPurpose);
+    if (setup.tools.length) setup.systemPrompt += '\n' + purposeGuideline;
     return setup;
   };
   // A junior that cannot go on says so in its report; its instructor decides what happens next.
@@ -390,11 +392,11 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (!checkpointing || checkpointed || stages.indexOf(to) <= stages.indexOf(stage)) return;
     stage = to; dueReason = reason;
   };
-  const checkpointer = checkpointing ? checkpointTool(async handoff => {
+  const checkpointer = checkpointing ? withPurpose(checkpointTool(async handoff => {
     checkpointed = await flow!.checkpoint({ reason: dueReason, forced: false, attempts: misses + 1, handoff });
     await telemetry.event('checkpoint_saved', { generation: checkpointed.generation, reason: dueReason, forced: false, attempts: misses + 1 });
     return checkpointed;
-  }) : undefined;
+  })) : undefined;
   const assess = () => {
     if (!checkpointing || checkpointed) return;
     // Due with about a quarter of the window left, urgent with about a tenth: most of a window is for working.
@@ -565,6 +567,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const toolDetails = new Map<string, { path?: string; size?: number; command?: string; url?: string; to?: string }>();
   // Calls that ran, or that the host stopped; any other finished call was refused before execution.
   const settled = new Map<string, 'ran' | 'stopped'>();
+  // What each call said it was for, from its start event to its end.
+  const purposes = new Map<string, string>();
   // Tips in what the model was last sent, those given since, and whether that context is close to compaction (agents/tips.ts).
   const tipping = config.tips?.enabled !== false;
   let tipsShown = new Set<string>(), nearCompaction = false;
@@ -616,7 +620,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       }
       assess();
       if (checkpointer && stage !== 'none') {
-        const notice = announced === stage && !missNotice ? undefined : stage === 'due' ? `[checkpoint due] ${why()}. if the work is done, just answer. otherwise finish the current step, then call checkpoint with a brief status and next step; a fresh agent continues with renewed limits.`
+        const notice = announced === stage && !missNotice ? undefined : stage === 'due' ? `[checkpoint due] ${why()}. if the work is done, just answer. otherwise finish the current step, then call checkpoint with a brief status and next step to continue with renewed limits.`
           : stage === 'urgent' ? `[checkpoint due] ${why()}. start no new work: inspect or settle tasks if needed, then call checkpoint now.`
           : `[checkpoint required] ${why()}. only checkpoint is available. attempt ${misses + 1} of 3; after that the host hands off without your notes.`;
         if (announced !== stage) void telemetry.event('checkpoint_due', { stage, reason: dueReason });
@@ -651,6 +655,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       return { context: { ...context, tools: withoutSearch(next.tools) }, messages: [{ role: 'user', content: `[notice] Updated task instructions and access:\n${next.systemPrompt}`, timestamp: Date.now() }] };
     },
       beforeToolCall: async ({ toolCall }) => {
+      toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) };
       sourceSaved = undefined;
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || input.signal?.aborted || approvalAbort.signal.aborted || timeout || terminated) { settled.set(toolCall.id, 'stopped'); return { block: true, terminate: true, reason: 'Attempt stopped' }; }
       // Control-plane calls: they never spend the window whose end makes them necessary.
@@ -697,6 +702,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       return undefined;
     },
     afterToolCall: async ({ toolCall, args, isError, result, context: sent }) => {
+      toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) }; args = withoutPurpose(args);
       settled.set(toolCall.id, 'ran');
       if (flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) return undefined;
       if (flow) {
@@ -878,8 +884,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       const text = redactor.push('', true); if (text) input.onEvent?.({ type: 'text', text });
       input.onEvent?.({ type: 'message_end' });
     } else if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
-      if (event.type === 'tool_execution_start') input.onActivity?.({ kind: 'waiting', label: `Running ${event.toolName}...` });
-      let detail: { path?: string; size?: number; command?: string; url?: string; to?: string; refused?: boolean } | undefined;
+      const purpose = event.type === 'tool_execution_start' ? purposeOf(event.args) : purposes.get(event.toolCallId);
+      if (event.type === 'tool_execution_start') { if (purpose) purposes.set(event.toolCallId, purpose); input.onActivity?.({ kind: 'waiting', label: purpose ? `${purpose}...` : `Running ${event.toolName}...` }); }
+      else purposes.delete(event.toolCallId);
+      let detail: { path?: string; size?: number; command?: string; url?: string; to?: string; refused?: boolean; purpose?: string } | undefined;
       if (event.type === 'tool_execution_start') {
         // What is about to run, for progress displays; the end event reports what actually ran.
         const args = (event.args ?? {}) as { path?: unknown; command?: unknown; url?: unknown; junior?: unknown };
@@ -893,7 +901,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         detail = { ...toolDetails.get(event.toolCallId), ...(state !== 'ran' ? { refused: true } : {}) }; toolDetails.delete(event.toolCallId);
       }
       const result = event.type === 'tool_execution_end' && event.toolName.startsWith('play_') ? JSON.stringify(event.result?.content?.[0]?.text ?? '').slice(1, 401) : undefined;
-      input.onEvent?.({ type: event.type, tool: event.toolName, ...('isError' in event ? { isError: event.isError } : {}), ...(result ? { result } : {}), ...detail });
+      input.onEvent?.({ type: event.type, tool: event.toolName, ...('isError' in event ? { isError: event.isError } : {}), ...(result ? { result } : {}), ...detail, ...(purpose ? { purpose } : {}) });
       const tip = event.type === 'tool_execution_end' ? tipFor.get(event.toolCallId) : undefined;
       if (tip) { tipFor.delete(event.toolCallId); return telemetry.event('tip', { name: tip, tool: event.toolName, attempt: input.attempt ?? 0, ...(input.junior ? { junior: input.junior.name } : {}) }); }
     }

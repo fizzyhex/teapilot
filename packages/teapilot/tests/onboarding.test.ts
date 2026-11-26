@@ -109,7 +109,7 @@ it('local live diagnostics require consent and do not expose credentials', async
     diagnostic(body, req, res);
   });
   f.config.models.capable.enabled = false;
-  Object.assign(f.config.models.fast, { enabled: true, id: 'local-test', baseUrl: `${f.server.url}/v1` });
+  Object.assign(f.config.models.fast, { enabled: true, id: 'local-test', baseUrl: `${f.server.url}/v1`, contextTokens: 10_240 });
   f.config.secrets.fast = 'paid-secret';
   const log = vi.fn();
   expect(await doctor(f.config, f.cwd, { live: true, log, consent: async () => false })).toBe(false);

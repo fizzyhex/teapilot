@@ -7,6 +7,7 @@ import {
   createReadTool, createWriteTool, createWriteToolDefinition, type FindOperations, type LsOperations,
 } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
+import { Type } from '@earendil-works/pi-ai';
 import { sniffImage } from '../discord/images.js';
 import { cleanChildEnvironment, protectedPart, within, type ExecutionPolicy } from '../execution/policy.js';
 import { IMAGE_MAX_BYTES, IMAGE_SIDE } from '../inference/context.js';
@@ -18,6 +19,45 @@ import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
 export const DEFAULT_READ_LINES = 200;
 export function boundedRead(tool: AgentTool): AgentTool {
   return { ...tool, execute: (id, args, ...rest) => tool.execute(id, { limit: DEFAULT_READ_LINES, ...(args as object) } as typeof args, ...rest) };
+}
+
+/**
+ * Every call says what it is for, in the model's own words, so progress shows intent rather than tool names. It
+ * comes first so it streams first; the host takes it off again before the tool, its policy or its bookkeeping see the call.
+ * Declared required, but a call without one still runs: refusing it would spend a turn on a progress line.
+ * Described once in the instructions (purposeGuideline) rather than on every tool, which small contexts pay for.
+ */
+const purposeParameter = Type.String();
+export const purposeGuideline = '- every tool call takes `purpose`: what it is for, in 3-10 words. shown to the user.';
+export function withPurpose(tool: AgentTool): AgentTool {
+  const schema = tool.parameters as { type?: unknown; properties?: Record<string, unknown>; required?: string[] };
+  if (schema.type !== 'object' || schema.properties?.purpose) return tool;
+  return {
+    ...tool,
+    parameters: { ...schema, properties: { purpose: purposeParameter, ...schema.properties }, required: ['purpose', ...schema.required ?? []] } as unknown as AgentTool['parameters'],
+    prepareArguments: raw => {
+      const args = tool.prepareArguments ? tool.prepareArguments(raw) : raw;
+      if (!args || typeof args !== 'object' || Array.isArray(args) || typeof (args as { purpose?: unknown }).purpose === 'string') return args as never;
+      return { ...args, purpose: '' } as never;
+    },
+    // In place: the policy resolves paths into this same object, which the host reads again after the call.
+    execute: (id, args, ...rest) => {
+      if (args && typeof args === 'object') delete (args as { purpose?: unknown }).purpose;
+      return tool.execute(id, args, ...rest);
+    },
+  };
+}
+export function withoutPurpose<T>(args: T): T {
+  if (!args || typeof args !== 'object' || !('purpose' in args)) return args;
+  const { purpose: _, ...rest } = args as Record<string, unknown>;
+  return rest as T;
+}
+/** A call's purpose as one short line, or nothing when the call has none. */
+export function purposeOf(args: unknown): string | undefined {
+  const purpose = (args as { purpose?: unknown } | undefined)?.purpose;
+  if (typeof purpose !== 'string') return undefined;
+  const line = purpose.replace(/[\p{Cc}\s]+/gu, ' ').trim();
+  return line ? line.slice(0, 120) : undefined;
 }
 
 /**

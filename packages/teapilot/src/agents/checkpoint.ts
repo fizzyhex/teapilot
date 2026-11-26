@@ -4,16 +4,17 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
-import { Type } from '@earendil-works/pi-ai';
+import { Type, type Message } from '@earendil-works/pi-ai';
 import type { ConversationTurn } from '../integration/events.js';
 import { replaceFileSync } from '../replace.js';
 import type { JuniorType } from './delegate.js';
 import { blockerParameters, blockerSchema, type Blocker } from '../workspace/blocker.js';
 
 /**
- * Checkpoints: a long request hands off to a fresh orchestrator before its limits end the work. The host owns the
- * facts (tasks, commits, failures, operations whose outcome is unknown); the agent adds a short, advisory handoff.
- * Each generation is one JSON file, so the facts and the handoff it carries are always written together.
+ * Checkpoints: a long request renews its orchestrator's limits before they end the work. The host owns the facts
+ * (tasks, commits, failures, operations whose outcome is unknown); the agent adds a short, advisory handoff. The
+ * orchestrator keeps its context unless the handoff's cause is the context itself; then a fresh one starts from the
+ * record. Each generation is one JSON file, so the facts and the handoff it carries are always written together.
  */
 
 export const taskStates = ['open', 'running', 'awaiting_verification', 'verified', 'blocked', 'cancelled'] as const;
@@ -38,6 +39,9 @@ export interface SavedJunior { name: string; description?: string; agent_type?: 
 interface Operation { tool: string; call: string; error?: string }
 /** Limits that came due, then failures that would otherwise have ended the request (always forced by the host). */
 export type HandoffReason = 'tool_calls' | 'junior_calls' | 'time' | 'context' | 'model_calls' | 'cancelled' | 'context_limit' | 'ineffective_calls' | 'search_unavailable' | 'missing_tool_call';
+/** Handoffs caused by the context itself (full, looping, or ending in a call that never ran): only these start clean. */
+const contextReasons = new Set<HandoffReason>(['context', 'context_limit', 'ineffective_calls', 'missing_tool_call']);
+export const needsFreshContext = (record: CheckpointRecord) => contextReasons.has(record.host.reason);
 
 export interface HostState {
   reason: HandoffReason; forced: boolean; attempts: number;
@@ -307,6 +311,25 @@ export function continuation(record: CheckpointRecord, parked = false, withdrawn
   return lines.join('\n');
 }
 
+/** What an orchestrator that keeps its context is told: only what it could not have seen itself. */
+export function renewal(record: CheckpointRecord, withdrawn: string[] = []): string {
+  const { host } = record;
+  const lines = [`[checkpoint ${record.generation}] you are continuing where you left off (handoff: ${reasons[host.reason]}${host.forced ? ', forced by the host' : ''}). limits are renewed; your context, scratchpad, juniors and tasks carry over.`];
+  for (const operation of host.unknown) lines.push(`- outcome unknown: ${operation.call}${operation.error ? ` (${operation.error})` : ''}. check its effect before repeating it`);
+  if (record.handoff) lines.push(`- your next step: ${record.handoff.next}`);
+  if (withdrawn.length) lines.push(`- withdrawn for this request: ${withdrawn.join(', ')}. skip any step that needs ${withdrawn.length === 1 ? 'it' : 'them'}.`);
+  if (record.steer) lines.push(`the user steered at this checkpoint: ${record.steer}`);
+  const advice = failureAdvice[host.reason];
+  if (advice) lines.push(advice);
+  return lines.join('\n');
+}
+
+/** A kept context without the notices that asked for checkpoints: answered now, they would only ask again. */
+export function withoutCheckpointNotices(messages: Message[]): Message[] {
+  const text = (message: Message) => message.role !== 'user' ? '' : typeof message.content === 'string' ? message.content : message.content.map(part => part.type === 'text' ? part.text : '').join('');
+  return messages.filter(message => !/^\[checkpoint (due|required)\]/.test(text(message)));
+}
+
 /** What people see at a checkpoint: a few lines; the full record is behind Details or in the file. */
 export function checkpointCard(record: CheckpointRecord): { title: string; lines: string[] } {
   const { host } = record;
@@ -330,7 +353,7 @@ export function checkpointDetails(record: CheckpointRecord, file?: string): stri
 export function checkpointTool(submit: (handoff: { status: string; next: string }) => Promise<CheckpointRecord>): AgentTool {
   return {
     name: 'checkpoint', label: 'Checkpoint',
-    description: 'Hand off to a fresh agent with renewed limits. The host records tasks, commits and failures itself; add a brief status and the next step.',
+    description: 'Renew your limits and carry on. The host records tasks, commits and failures itself; add a brief status and the next step.',
     parameters: Type.Object({
       // Lenient limits: a long handoff is cut short when saved rather than refused, which would spend an attempt.
       status: Type.String({ minLength: 1, maxLength: 2000, description: 'Where the work stands, in a sentence or two.' }),
@@ -340,7 +363,7 @@ export function checkpointTool(submit: (handoff: { status: string; next: string 
       const { status, next } = args as { status?: unknown; next?: unknown };
       if (typeof status !== 'string' || !status.trim() || typeof next !== 'string' || !next.trim()) throw new Error('checkpoint needs a non-empty status and next step');
       const record = await submit({ status, next });
-      return { content: [{ type: 'text', text: `checkpoint ${record.generation} saved. this agent ends here.` }], details: { checkpoint: record.generation }, terminate: true };
+      return { content: [{ type: 'text', text: `checkpoint ${record.generation} saved.` }], details: { checkpoint: record.generation }, terminate: true };
     },
   };
 }

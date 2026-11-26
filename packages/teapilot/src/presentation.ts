@@ -14,9 +14,12 @@ export function terminalColour(tty: boolean | undefined, env = process.env): boo
 }
 const paint = (text: string, code: string, enabled: boolean) => enabled ? `\x1b[${code}m${text}\x1b[0m` : text;
 
-/** One line summarising a completed tool call, for a per-call progress trail; a junior's calls carry its name. */
+/**
+ * One line summarising a tool call, for a per-call progress trail: what the model said it was for, then what ran.
+ * A junior's calls carry its name.
+ */
 export function describeTool(event: HostEvent): string {
-  return (typeof event.junior === 'string' ? `${event.junior}: ` : '') + describeCall(event);
+  return (typeof event.junior === 'string' ? `${event.junior}: ` : '') + (typeof event.purpose === 'string' ? `${event.purpose} · ` : '') + describeCall(event);
 }
 
 function describeCall(event: HostEvent): string {
@@ -453,7 +456,7 @@ export class TerminalPresentation implements ActivityUI {
       else { this.markdown.push(event.text); this.showPreview(); this.draw(); }
     } else if (event.type === 'route') this.casual = event.casual === true;
     else if (event.type === 'message_end') { this.clear(); this.endMessage(); this.draw(); }
-    else if (event.type === 'tool_execution_start') this.setActivity({ kind: 'waiting', label: `${typeof event.junior === 'string' ? `${event.junior}: ` : ''}Running ${String(event.tool)}...` });
+    else if (event.type === 'tool_execution_start') this.setActivity({ kind: 'waiting', label: `${typeof event.junior === 'string' ? `${event.junior}: ` : ''}${typeof event.purpose === 'string' ? event.purpose : `Running ${String(event.tool)}`}...` });
     else if (event.type === 'tool_execution_end') this.write(`${paint(describeTool(event), '2', this.colour)}\n`);
     else if (event.type === 'checkpoint' && Array.isArray(event.lines)) {
       this.endMessage(); this.clipKind = undefined; this.collapse();
