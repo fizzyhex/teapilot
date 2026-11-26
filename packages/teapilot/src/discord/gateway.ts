@@ -18,7 +18,7 @@ import type { PlayInteraction, PlaySurface } from './play/runtime.js';
 import type { DiscordSettings } from './settings.js';
 import { emptyClipboard, expandPrefix, type Paste } from './share.js';
 import type { CheckpointDecision } from '../agents/checkpoint.js';
-import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointVerdict, checkpointWaiting, steerHoldMs } from './checkpoint.js';
+import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointSession, pausedCheckpoint, type CheckpointAsk } from './checkpoint.js';
 import { browserMenu } from './commands.js';
 
 /** How far the Reply menu follows a message's replies back, and how long it may spend fetching them. */
@@ -307,26 +307,17 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       if (signal.aborted) abort();
     }));
   };
-  const askCheckpoint = (text: string, details: string, signal: AbortSignal, timeoutMs: number, post: (payload: Payload) => Promise<{ id: string }>, revise: (id: string, payload: Payload) => Promise<unknown>): Promise<CheckpointDecision> => {
+  const askCheckpoint = (text: string, details: string, signal: AbortSignal, timeoutMs: number, ask: CheckpointAsk, post: (payload: Payload) => Promise<{ id: string }>, revise: (id: string, payload: Payload) => Promise<unknown>): Promise<CheckpointDecision> => {
     if (signal.aborted) return Promise.resolve({ action: 'continue' });
     const nonce = randomUUID();
-    return post({ content: checkpointWaiting(text, timeoutMs), components: [checkpointRow(nonce)] as unknown as Payload['components'], ...quiet }).then(message => new Promise(resolve => {
-      let settled = false;
-      let timer = setTimeout(() => settle({ action: 'continue' }), timeoutMs);
-      const settle = (decision: CheckpointDecision, actor?: string) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
-        pendingCheckpoints.delete(nonce);
-        void revise(message.id, { content: settleContinuationText(text, checkpointVerdict(decision, actor)), components: [], ...quiet }).catch(noop);
-        resolve(decision);
-      };
-      const abort = () => settle({ action: 'continue' });
-      pendingCheckpoints.set(nonce, { details, resolve: settle,
-        steering: () => { if (settled) return false; clearTimeout(timer); timer = setTimeout(() => settle({ action: 'continue' }), steerHoldMs); return true; } });
-      signal.addEventListener('abort', abort, { once: true });
-    }));
+    let posted: Promise<{ id: string }> | undefined;
+    const session = checkpointSession(text, timeoutMs, ask, signal,
+      verdict => void posted?.then(message => revise(message.id, { content: settleContinuationText(text, verdict), components: [], ...quiet })).catch(noop),
+      () => pendingCheckpoints.delete(nonce));
+    pendingCheckpoints.set(nonce, { details, resolve: session.resolve, steering: session.steering });
+    posted = post({ content: session.content, components: [checkpointRow(nonce, session.live)] as unknown as Payload['components'], ...quiet });
+    // A card that can't be posted asks nobody: the work carries on.
+    return posted.then(() => session.decided, () => { session.close(); return { action: 'continue' as const }; });
   };
   const settleContinuationText = (text: string, verdict: string) => `${text.slice(0, MESSAGE_LIMIT - verdict.length - 2)}\n\n${verdict}`;
 
@@ -384,7 +375,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       typing() { void channel.sendTyping().catch(noop); },
       askApproval: (text, signal, users = false) => askApproval(text, signal, users, payload => channel.send(payload), async (id, payload) => (sent.get(id) ?? await channel.messages.fetch(id)).edit(payload)),
       askContinuationBudget: (text, signal, timeoutMs = 45_000) => askContinuationBudget(text, signal, timeoutMs, payload => channel.send(payload), async (id, payload) => (sent.get(id) ?? await channel.messages.fetch(id)).edit(payload)),
-      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs) => askCheckpoint(text, details, signal, timeoutMs, payload => channel.send(payload), async (id, payload) => (sent.get(id) ?? await channel.messages.fetch(id)).edit(payload)),
+      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs, ask = pausedCheckpoint) => askCheckpoint(text, details, signal, timeoutMs, ask, payload => channel.send(payload), async (id, payload) => (sent.get(id) ?? await channel.messages.fetch(id)).edit(payload)),
     };
   };
 
@@ -449,7 +440,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       typing: noop,
       askApproval: (text, signal, users = false) => askApproval(text, signal, users, async payload => ({ id: await feed.post(payload) }), (id, payload) => feed.revise(id, payload)),
       askContinuationBudget: (text, signal, timeoutMs = 45_000) => askContinuationBudget(text, signal, timeoutMs, async payload => ({ id: await feed.post(payload) }), (id, payload) => feed.revise(id, payload)),
-      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs) => askCheckpoint(text, details, signal, timeoutMs, async payload => ({ id: await feed.post(payload) }), (id, payload) => feed.revise(id, payload)),
+      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs, ask = pausedCheckpoint) => askCheckpoint(text, details, signal, timeoutMs, ask, async payload => ({ id: await feed.post(payload) }), (id, payload) => feed.revise(id, payload)),
       // The runtime stops editing through this interaction once it expires, and uses the app's clicks after that.
       async postApp(payload) {
         if (!feed.live) throw new Error('Discord has stopped the updates of this reply; press Resume on its status card first.');

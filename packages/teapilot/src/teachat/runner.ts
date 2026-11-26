@@ -23,7 +23,7 @@ export async function gossipCall(config: Config, tier: Tier, budget: SpendGovern
   const state: InferenceState = { turns: 0 };
   const agent = new Agent({
     initialState: { model: piModel(modelFor(scoped, tier), effectiveProfile(scoped, tier)), systemPrompt: system, tools: options.tools ?? [], thinkingLevel: thinkingFor(scoped, tier) },
-    streamFn: guardedStream(scoped, tier, budget, telemetry, state), toolExecution: 'sequential',
+    streamFn: guardedStream(scoped, tier, budget, telemetry, state, { priority: 2 }), toolExecution: 'sequential',
   });
   const abort = () => agent.abort();
   const timer = setTimeout(abort, config.policy.limits.attemptTimeoutMs);

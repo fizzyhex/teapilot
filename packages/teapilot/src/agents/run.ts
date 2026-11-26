@@ -1,11 +1,11 @@
 import type { ActivitySink } from '../activity.js';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
-import { Agent, type AgentTool } from '@earendil-works/pi-agent-core';
+import { Agent, type AgentLoopTurnUpdate, type AgentTool } from '@earendil-works/pi-agent-core';
 import { Type, type Message } from '@earendil-works/pi-ai';
 import { calibratedTokens, estimateValueTokens, IMAGE_TOKENS, replyRoom } from '../inference/context.js';
 import type { Config, Tier, Workload } from '../config.js';
-import { modelFor, effectiveProfile } from '../routing/execution.js';
+import { modelFor, effectiveProfile, type ThinkingLevel } from '../routing/execution.js';
 import { modeFor, sideReadable, withPrerequisites, type Mode, type Permission } from '../execution/grants.js';
 import { ExecutionPolicy, within, type Approve, type BeforeMutation } from '../execution/policy.js';
 import { StreamRedactor, type EventSink, type ConversationTurn } from '../integration/events.js';
@@ -17,7 +17,7 @@ import type { Telemetry } from '../telemetry/outcome.js';
 import { accessTools, type AccessAdmin } from './access.js';
 import { ask } from './ask.js';
 import { casualPrompt } from './casual.js';
-import { delegateTool, delegationMinContext, delegationPrompt, juniorPrompt, juniorTools, juniorPlayWithheld, juniorReportMargin, reportTool, type JuniorRole } from './delegate.js';
+import { backgroundWithheld, delegateTool, delegationMinContext, delegationPrompt, juniorPrompt, juniorTools, juniorPlayWithheld, juniorReportMargin, reportTool, type JuniorRole } from './delegate.js';
 import { RequestAllowance, budgetWarning, budgetWarningShare, planningCallLimit, resolveToolBudget } from './allowance.js';
 import { planText, looksLikePlan } from '../workspace/plan.js';
 import { coder } from './coder.js';
@@ -43,6 +43,7 @@ import { skillCache } from '../skills/cache.js';
 import { SkillStore } from '../skills/store.js';
 import { skillQuery, skillReferencePrefix, skillSource, skillTools } from './skills.js';
 import { checkpointInspection, checkpointTool, taskwriteTool, workflowTasks, type CheckpointRecord, type HandoffReason, type Workflow } from './checkpoint.js';
+import { steerNotice, type Steering } from './steering.js';
 
 export interface AttemptInput {
   config: Config; tier: Tier; workload: Workload; cwd: string; prompt: string; web: boolean;
@@ -74,6 +75,10 @@ export interface AttemptInput {
   webController?: WebController;
   /** The session's scratchpad folder (workspace/scratch.ts): the agent's own working files, never the project's. */
   scratch?: string;
+  /** What a person sends while the request runs (agents/steering.ts); only the instructor reads it. */
+  steering?: Steering;
+  /** A reasoning level in place of the tier's, as a junior's type may ask for (agents/delegate.ts juniorProfile). */
+  thinking?: ThinkingLevel;
   /** This attempt's place in its request, from 0, for traces. */
   attempt?: number;
   /** The request as the conversation will record its turn (without attachments or handoff), for finding that turn again after a compaction. */
@@ -220,7 +225,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     const full = (ownFiles ? ownPolicy! : policy).resolve(path);
     return relative(ownFiles && within(ownRoot!, full, true) ? ownRoot! : policy.root, full) || path;
   };
-  const model = modelFor(config, tier); const tierProfile = effectiveProfile(config, tier);
+  const model = modelFor(config, tier); const tierProfile = { ...effectiveProfile(config, tier), ...(input.thinking ? { thinking: input.thinking } : {}) };
   // A discord.play turn writes a whole app in one write call, so it gets room for one even on tiers set for short answers.
   const playing = Boolean(input.play) && effectiveConfig.policy.permissions.includes('discord.play');
   const profile = playing ? { ...tierProfile, maxOutputTokens: Math.max(tierProfile.maxOutputTokens, Math.min(playOutputTokens, model.maxOutputTokens)) } : tierProfile;
@@ -238,6 +243,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   let messages = (): Message[] => [];
   // Small models sometimes answer "done" to a change request without calling a tool; the host holds them to it once.
   let changed = false, claimChecked = false, claimNotice = false;
+  // A final answer while background juniors still work is asked about once; a second one cancels them.
+  let juniorsChallenged = false, juniorsNotice = false;
   let claimed: Message | undefined;
   // A page is at most about a third of this model's context, and pages together at most about a quarter
   // of it in tokens, so the attempt keeps room to reason and answer.
@@ -317,7 +324,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     // An allow-list, so tools added later stay out of side questions until they are known to only read.
     if (input.side) setup.tools = setup.tools.filter(tool => sideTools.has(tool.name));
     if (input.readOnly) setup.tools = planningTools(setup.tools);
-    if (input.junior) setup.tools = juniorTools(setup.tools);
+    if (input.junior) setup.tools = juniorTools(setup.tools).filter(tool => !input.junior!.background || !backgroundWithheld.includes(tool.name));
     setup.tools = setup.tools.map(withPurpose);
     if (setup.tools.length) setup.systemPrompt += '\n' + purposeGuideline;
     return setup;
@@ -383,8 +390,9 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const gateInstructor = () => allowance.ensureInstructor(approvalAbort.signal, continuationApproval);
   // Juniors keep their transcripts in the scratchpad, and a short context gains little from them.
   const delegation = model.toolCalling && !input.casual && !input.side && !input.junior && scratchFolder && config.delegation?.enabled !== false && profile.contextTokens >= delegationMinContext
-    ? delegateTool({ ...input, config, recovery }, scratchFolder, ownRoot, clock, runAttempt, allowance) : undefined;
+    ? delegateTool({ ...input, config, recovery }, scratchFolder, ownRoot, clock, runAttempt, allowance, () => [...evidence.changedFiles]) : undefined;
   if (delegation) controlTools.push(delegation.tool);
+  if (delegation && (config.policy.limits.maxBackgroundJuniors ?? 2) > 0) controlTools.push(delegation.waitTool);
   const flow = !input.junior && !input.casual && !input.side && !input.readOnly && model.toolCalling ? input.workflow : undefined;
   if (flow && delegation) controlTools.push(taskwriteTool(flow));
   // Checkpoints: as this orchestrator's window closes, it is asked to hand off (due, then urgent, then only
@@ -399,6 +407,11 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     stage = to; dueReason = reason;
   };
   const checkpointer = checkpointing ? withPurpose(checkpointTool(async handoff => {
+    // Background juniors finish first, so the checkpoint holds their results rather than half-done work.
+    if (delegation?.running.length) {
+      input.onActivity?.({ kind: 'waiting', label: 'Waiting for juniors before the checkpoint...' });
+      await delegation.idle();
+    }
     checkpointed = await flow!.checkpoint({ reason: dueReason, forced: false, attempts: misses + 1, handoff });
     await telemetry.event('checkpoint_saved', { generation: checkpointed.generation, reason: dueReason, forced: false, attempts: misses + 1 });
     return checkpointed;
@@ -417,8 +430,9 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (delegation?.used && delegation.exhausted) raise('due', 'junior_calls');
     // A second compaction loses more than a fresh agent with the host's facts would.
     if (nearCompaction && lead !== opening.lead) raise('due', 'context');
+    if (input.steering?.stopRequested && !input.junior) raise('urgent', 'user_stop');
   };
-  const why = () => dueReason === 'tool_calls' ? `${Math.max(0, allowance.callsRemainingFor())} tool calls left in this window`
+  const why = () => dueReason === 'user_stop' ? 'the user asked you to pause' : dueReason === 'tool_calls' ? `${Math.max(0, allowance.callsRemainingFor())} tool calls left in this window`
     : dueReason === 'junior_calls' ? 'the junior allowance for this window is spent'
     : dueReason === 'time' ? 'this window\'s time is nearly up' : dueReason === 'context' ? 'context is filling again after compaction' : 'model calls are nearly spent';
   /** Urgent keeps looking and bookkeeping; final keeps the checkpoint alone. */
@@ -441,7 +455,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const length = summaryLength(profile.contextTokens);
   const summarising = (tokensBefore: number, messages: { summarise: Message[]; turnPrefix?: Message[] }) => summarise({
     ...messages, previous: summary, settings, tokensBefore, signal: input.signal, words: length.words, model: { ...piModel(model, profile), maxTokens: length.maxTokens },
-    streamFn: guardedStream(config, tier, input.budget, telemetry, { turns: 0 }, { outputTokens: length.maxTokens, thinking: 'off', admit: () => allowance.consumeModel() }),
+    streamFn: guardedStream(config, tier, input.budget, telemetry, { turns: 0 }, { outputTokens: length.maxTokens, thinking: 'off', priority: input.junior ? 1 : 0, admit: () => allowance.consumeModel() }),
   });
   // A compaction takes a model call of its own, so people are told it is happening and, through its telemetry event, how it went.
   const compacted = async (trigger: 'history' | 'context', run: () => Promise<Compaction>, fields: Record<string, unknown>) => {
@@ -480,7 +494,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (result) { summary = result; turns = turns.slice(dropped); history = fitted(); }
   }
   if (fit?.turns) await telemetry.event('history_fit', { attempt: input.attempt ?? 0, ...fit, ...(summary ? { summarised: true } : {}), ...(config.test?.historyTokens !== undefined || config.test?.compactHistory ? { forced: true } : {}) });
-  const stream = guardedStream(config, tier, input.budget, telemetry, inference, { ...(playing ? { outputTokens: profile.maxOutputTokens } : {}), admit: () => allowance.consumeModel() });
+  const stream = guardedStream(config, tier, input.budget, telemetry, inference, { ...(playing ? { outputTokens: profile.maxOutputTokens } : {}), ...(input.thinking ? { thinking: input.thinking } : {}), priority: input.junior ? 1 : 0, admit: () => allowance.consumeModel() });
   // The summary at the head of the context, and where in the agent's messages the newest compaction kept from.
   let lead = summary ? history[0] : undefined, keptFrom = 0, compactionFailed = false;
   const opening = { lead, history: new Set<unknown>(history) };
@@ -619,10 +633,20 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       return context === given ? undefined : { context };
     },
     prepareNextTurnWithContext: async ({ context }) => {
+      // What a person sent while this ran reaches the instructor with its next call, whatever else that call is told.
+      const steers = input.junior ? [] : input.steering?.drain() ?? [];
+      // Without a checkpoint to pause at, a stop asks for an answer from what is already known.
+      if (!input.junior && input.steering?.stopRequested && !checkpointing && !evidence.answerNow) { evidence.answerNow = true; evidence.answerWhy = 'the user asked you to wrap up'; }
+      const turn = await (async (): Promise<AgentLoopTurnUpdate | undefined> => {
       if (planRepair) {
         const messages: Message[] = planRepairNotice ? [{ role: 'user', content: '[notice] return the complete existing proposal inside <plan> tags; do not research or change its scope.', timestamp: Date.now() }] : [];
         planRepairNotice = false;
         return { context: { ...context, tools: [] }, messages };
+      }
+      if (juniorsNotice) {
+        juniorsNotice = false;
+        const busy = delegation?.running ?? [];
+        if (busy.length) return { messages: [{ role: 'user', content: `[notice] ${busy.join(', ')} ${busy.length === 1 ? 'is' : 'are'} still working in the background. call junior_wait for ${busy.length === 1 ? 'its result' : 'their results'}, or answer again to cancel ${busy.length === 1 ? 'it' : 'them'}.`, timestamp: Date.now() }] };
       }
       assess();
       if (checkpointer && stage !== 'none') {
@@ -659,13 +683,23 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       toolsChanged = false;
       const next = await compose();
       return { context: { ...context, tools: withoutSearch(next.tools) }, messages: [{ role: 'user', content: `[notice] Updated task instructions and access:\n${next.systemPrompt}`, timestamp: Date.now() }] };
+      })();
+      // Background juniors' results arrive as they finish, like steers, whatever else this turn is told.
+      const arrived = delegation?.deliver() ?? [];
+      if (!steers.length && !arrived.length) return turn;
+      const extra: Message[] = arrived.map(text => ({ role: 'user', content: text, timestamp: Date.now() }));
+      if (steers.length) {
+        extra.push({ role: 'user', content: steerNotice(steers), timestamp: Date.now() });
+        void telemetry.event('steer', { count: steers.length });
+      }
+      return { ...turn, messages: [...turn?.messages ?? [], ...extra] };
     },
       beforeToolCall: async ({ toolCall }) => {
       toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) };
       sourceSaved = undefined;
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || input.signal?.aborted || approvalAbort.signal.aborted || timeout || terminated) { settled.set(toolCall.id, 'stopped'); return { block: true, terminate: true, reason: 'Attempt stopped' }; }
       // Control-plane calls: they never spend the window whose end makes them necessary.
-      if (flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) return undefined;
+      if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait') return undefined;
       if (evidence.answerNow && (!input.junior || toolCall.name !== 'report')) return { block: true, reason: 'exploration finished; synthesize from existing evidence' };
       if (evidence.searchExhausted && toolCall.name === 'web_search') return { block: true, reason: 'Search refused: search is unavailable or repeated searches found no new evidence. Continue without it, clearly stating any gaps.' };
       if (evidence.readsExhausted && toolCall.name === 'web_read') return { block: true, reason: 'Reading refused: the page budget is spent or reads kept returning the same page. Continue without it, clearly stating any gaps.' };
@@ -710,7 +744,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     afterToolCall: async ({ toolCall, args, isError, result, context: sent }) => {
       toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) }; args = withoutPurpose(args);
       settled.set(toolCall.id, 'ran');
-      if (flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) return undefined;
+      if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait') return undefined;
       if (flow) {
         const text = result.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
         flow.settle(toolCall.id, toolCall.name, args, isError || Boolean((result.details as { outcome?: ToolOutcome } | undefined)?.outcome?.failed), text);
@@ -839,6 +873,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         if (!budgetDenialSynthesisStarted) { budgetDenialSynthesisStarted = true; return { action: 'continue' }; }
         return { action: 'end' };
       }
+      if (delegation?.running.length && message.stopReason === 'stop' && !message.content.some(part => part.type === 'toolCall')) {
+        if (!juniorsChallenged) { juniorsChallenged = true; juniorsNotice = true; return { action: 'continue' }; }
+        delegation.cancelAll('its instructor answered without it');
+      }
       // Usually code or long text the model put in the arguments; asking again with that hint tends to work.
       if (lost(message)) {
         const count = recovery.lostCalls.get(modelKey) ?? 0;
@@ -939,6 +977,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     } else await agent.prompt(input.prompt, pictures.length ? pictures : undefined);
   } finally {
     terminated = true;
+    // An attempt never leaves a junior working behind it.
+    if (delegation?.running.length) { delegation.cancelAll('the attempt ended'); await delegation.idle(); }
     if (!input.junior) allowance.finishQueuedBatch();
     approvalAbort.abort(new Error('attempt ended'));
     clearTimeout(timer);

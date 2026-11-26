@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import { configDirectory, isTierPreference, loadConfig, tierPreferences, type Workload } from './config.js';
 import { runHost, type CheckpointView, type HostRequest } from './host.js';
+import { Steering } from './agents/steering.js';
 import type { CheckpointDecision } from './agents/checkpoint.js';
 import { casualLines, paceLines } from './casual.js';
 import { runSession } from './chat.js';
@@ -163,31 +164,65 @@ async function main(): Promise<void> {
     if (values.tier !== undefined && !isTierPreference(values.tier)) throw new Error(`--tier must be ${tierPreferences.join(', ')}.`);
     const tier = values.tier;
     const request: HostRequest = { prompt, workload, cwd: resolve(values.cwd), web: values.web, correction: values.correction, tier, signal: controller.signal };
-    // A checkpoint is a moment to steer or stop; without anyone at the terminal, work simply carries on.
-    const onCheckpoint = async (_view: CheckpointView, signal?: AbortSignal): Promise<CheckpointDecision> => {
-      if (!ui || values.json || controller.signal.aborted) return { action: 'continue' };
+    // A routine checkpoint is a card and work carries on; one with a concern asks, and falls back if nobody answers.
+    const onCheckpoint = async (view: CheckpointView, signal?: AbortSignal): Promise<CheckpointDecision> => {
+      if (!ui || values.json || controller.signal.aborted || !view.pause) return { action: 'continue' };
+      const waitMs = config.policy.checkpoints?.waitMs ?? 600_000;
+      const expiry = AbortSignal.timeout(waitMs);
+      const asking = AbortSignal.any([expiry, ...signal ? [signal] : []]);
       presentation.pause();
       try {
-        const choice = await ui.choose('checkpoint: how should teapilot go on?', ['continue', 'steer (add a direction first)', 'stop and park it'], 0);
+        const choice = await ui.choose(`checkpoint: how should teapilot go on? (${view.fallback === 'stop' ? 'parks' : 'carries on'} in ${Math.round(waitMs / 60_000)}m without an answer)`, ['continue', 'steer (add a direction first)', 'stop and park it'], 0, asking);
         if (choice === 2) return { action: 'stop' };
         const text = choice === 1 ? (await ui.input('steer', '', false, signal)).trim() : '';
         return text ? { action: 'steer', text } : { action: 'continue' };
+      } catch (error) {
+        if (!expiry.aborted) throw error;
+        presentation.log(view.fallback === 'stop' ? 'no answer; parking it.' : 'no answer; carrying on.');
+        return { action: view.fallback };
       } finally { presentation.start(); }
     };
     const dependencies = { approve, onCheckpoint, onActivity: presentation.setActivity, onProgress: (message: string) => presentation.log(redact(message)), onEvent: (event: import('./integration/events.js').HostEvent) => presentation.event(event) };
+    /** s steers and p pauses while a request runs: each is heard at the agent's next turn. */
+    const steerKeys = (steering: Steering) => {
+      if (!ui || values.json || !process.stdin.isTTY) return () => undefined;
+      let busy = false;
+      const stop = ui.keys({
+        s: () => {
+          if (busy) return; busy = true;
+          presentation.pause();
+          void ui.input('steer', '', false, controller.signal).then(text => {
+            if (!text.trim()) return;
+            steering.steer(text);
+            presentation.log('steer sent; teapilot reads it before its next step.');
+          }).catch(() => undefined).finally(() => { busy = false; if (!controller.signal.aborted) presentation.start(); });
+        },
+        p: () => {
+          if (steering.stopRequested) return;
+          steering.stop();
+          presentation.log('pausing at the next checkpoint (or wrapping up where there is none).');
+        },
+      });
+      presentation.hint = 's steer · p pause';
+      return () => { stop(); presentation.hint = undefined; };
+    };
     const execute = async (request: HostRequest) => {
       let result;
+      const steering = new Steering();
+      const stopKeys = steerKeys(steering);
       presentation.start();
-      try { result = await runHost(config, request, dependencies); }
-      catch (error) {
-        if (!(error instanceof SearchSetupError) || !ui || values.json) throw error;
-        presentation.pause();
-        presentation.log(error.message);
-        if (!await ui.confirm('Continue without web search? The answer will be unverified against current sources.')) throw error;
-        presentation.start();
-        result = await runHost(config, { ...request, web: false }, dependencies);
-        result.text = `Web search was unavailable. This answer is unverified against current sources.\n\n${result.text}`;
-      }
+      try {
+        try { result = await runHost(config, { ...request, steering }, dependencies); }
+        catch (error) {
+          if (!(error instanceof SearchSetupError) || !ui || values.json) throw error;
+          presentation.pause();
+          presentation.log(error.message);
+          if (!await ui.confirm('Continue without web search? The answer will be unverified against current sources.')) throw error;
+          presentation.start();
+          result = await runHost(config, { ...request, web: false, steering }, dependencies);
+          result.text = `Web search was unavailable. This answer is unverified against current sources.\n\n${result.text}`;
+        }
+      } finally { stopKeys(); }
       // A conversational reply is shown a line at a time, like messages arriving, and without a result line.
       const lines = result.casual && result.success && !values.json ? casualLines(result.text) : undefined;
       if (values.json) console.log(JSON.stringify(result, null, 2));

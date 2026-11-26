@@ -8,7 +8,7 @@ import { SetupScreen } from './screen.js';
 
 export interface SetupUI extends ActivityUI {
   input(message: string, fallback?: string, secret?: boolean, signal?: AbortSignal): Promise<string>;
-  choose(message: string, choices: string[], fallback?: number): Promise<number>;
+  choose(message: string, choices: string[], fallback?: number, signal?: AbortSignal): Promise<number>;
   confirm(message: string, signal?: AbortSignal): Promise<boolean>;
   log(message: string): void;
   /** Take over the terminal for tabbed setup, when it is interactive and large enough. */
@@ -28,7 +28,7 @@ export async function chooseMany(ui: SetupUI, message: string, choices: string[]
   }
 }
 
-export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentation): SetupUI & { close(): void; prompt(message: string, cwd: string, context?: ComposerContext): Promise<string> } {
+export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentation): SetupUI & { close(): void; prompt(message: string, cwd: string, context?: ComposerContext): Promise<string>; keys(handlers: Record<string, () => void>): () => void } {
   const colour = terminalColour(process.stderr.isTTY) && !process.env.NODE_DISABLE_COLORS;
   const paint = (format: Parameters<typeof styleText>[0], text: string) => colour ? styleText(format, text, { validateStream: false }) : text;
   // `£` marks anything that can incur charges.
@@ -52,6 +52,25 @@ export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentat
   const write = (text: string) => presentation ? presentation.write(text) : process.stderr.write(text);
   const touch = () => presentation?.touchPrompt();
   process.stdin.prependListener('data', touch);
+  // Single keys while work runs (see keys): they never reach readline, and any prompt takes the keyboard back meanwhile.
+  let onKey: ((chunk: Buffer) => void) | undefined, keysOn = false;
+  const keysOff = () => {
+    if (!keysOn || !onKey) return;
+    keysOn = false;
+    process.stdin.removeListener('data', onKey);
+    // Paused but left raw: on Windows, leaving raw mode while a read is pending turns it into a cooked read that
+    // swallows the next prompt's keys (see prompt.ts). Whoever reads next sets the mode it needs.
+    process.stdin.pause();
+    process.stdin.on('data', forward); process.stdin.prependListener('data', touch);
+  };
+  const keysBack = () => {
+    if (keysOn || !onKey) return;
+    keysOn = true;
+    process.stdin.removeListener('data', forward); process.stdin.removeListener('data', touch);
+    process.stdin.setRawMode(true);
+    process.stdin.on('data', onKey);
+    process.stdin.resume();
+  };
   const ui = {
     activity: presentation?.activity,
     suspend: () => {
@@ -74,6 +93,8 @@ export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentat
         : terminal.getCursorPos());
       let submitted = false;
       let answer = '';
+      const listening = keysOn;
+      keysOff();
       if (secret) { process.stderr.write(label); hidden = true; }
       try {
         process.stdin.resume();
@@ -91,13 +112,14 @@ export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentat
         const occupied = submitted && terminalRows(text, process.stderr.columns || 80) !== undefined
           ? Math.floor(text.length / (process.stderr.columns || 80)) + 1 : undefined;
         presentation?.endPrompt(submitted, occupied ?? Number.MAX_SAFE_INTEGER);
+        if (listening) keysBack();
       }
     },
-    async choose(message: string, choices: string[], fallback = 0): Promise<number> {
+    async choose(message: string, choices: string[], fallback = 0, extraSignal?: AbortSignal): Promise<number> {
       write(`\n${paint('bold', message)}\n\n`);
       choices.forEach((choice, index) => write(`  ${paint('cyan', String(index + 1))}. ${choice}\n`));
       for (;;) {
-        const value = Number(await ui.input('Choose', String(fallback + 1)));
+        const value = Number(await ui.input('Choose', String(fallback + 1), false, extraSignal));
         if (Number.isInteger(value) && value >= 1 && value <= choices.length) return value - 1;
         ui.log(`Enter a number from 1 to ${choices.length}.`);
       }
@@ -108,6 +130,7 @@ export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentat
     },
     prompt: async (message: string, cwd: string, context?: ComposerContext) => {
       const { promptInput } = await import('../prompt.js');
+      keysOff(); onKey = undefined;
       terminal.pause();
       process.stdin.removeListener('data', forward);
       presentation?.pause();
@@ -126,7 +149,23 @@ export function terminalUI(signal: AbortSignal, presentation?: TerminalPresentat
       screen.open();
       return screen;
     },
-    close: () => { process.stdin.removeListener('data', forward); input.destroy(); process.stdin.pause(); process.stdin.removeListener('data', touch); process.stderr.removeListener('resize', resize); terminal.close(); },
+    /**
+     * Listens for single keys while work runs, case-insensitively; Ctrl+C still interrupts. Returns how to stop.
+     * Nothing is listened for unless stdin is a terminal.
+     */
+    keys: (handlers: Record<string, () => void>): (() => void) => {
+      if (!process.stdin.isTTY) return () => undefined;
+      keysOff();
+      const handler = (chunk: Buffer) => {
+        const key = chunk.toString('utf8');
+        if (key === '\x03') { process.emit('SIGINT'); return; }
+        handlers[key.toLowerCase()]?.();
+      };
+      onKey = handler;
+      keysBack();
+      return () => { if (onKey !== handler) return; keysOff(); onKey = undefined; };
+    },
+    close: () => { keysOff(); onKey = undefined; process.stdin.removeListener('data', forward); input.destroy(); process.stdin.pause(); process.stdin.removeListener('data', touch); process.stderr.removeListener('resize', resize); terminal.close(); },
   };
   terminal.on('SIGINT', () => process.emit('SIGINT'));
   return ui;

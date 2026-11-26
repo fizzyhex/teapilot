@@ -18,7 +18,7 @@ import { MESSAGE_LIMIT, viewSourcePrefix } from '../../src/discord/render.js';
 import { emptyClipboard, expandPrefix } from '../../src/discord/share.js';
 import { checkFiles, checkMessage, checkModal, componentsV2, DiscordRejected } from './validate.js';
 import type { CheckpointDecision } from '../../src/agents/checkpoint.js';
-import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointVerdict, checkpointWaiting, steerHoldMs, type CheckpointButton } from '../../src/discord/checkpoint.js';
+import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointSession, pausedCheckpoint, type CheckpointButton } from '../../src/discord/checkpoint.js';
 
 type Json = Record<string, unknown>;
 type Row = { type: number; components: Json[] };
@@ -324,26 +324,17 @@ export class World {
         return posted;
       },
       typing: () => this.emit(`… ${bot.name} is typing in ${channel.name}`),
-      // Like the real gateway (src/discord/checkpoint.ts): it continues by itself unless someone steers or stops.
-      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs) => {
+      // Like the real gateway (src/discord/checkpoint.ts): one card's life comes from the same session.
+      askCheckpoint: (text, details, signal, timeoutMs = checkpointWaitMs, ask = pausedCheckpoint) => {
         if (signal.aborted) return Promise.resolve({ action: 'continue' as const });
         const nonce = String(++this.counters.approval);
-        const message = this.post(channel, bot.name, { content: checkpointWaiting(text, timeoutMs), components: [checkpointRow(nonce) as Row] });
-        return new Promise<CheckpointDecision>(resolve => {
-          let timer = setTimeout(() => finish({ action: 'continue' }), timeoutMs);
-          const finish = (decision: CheckpointDecision, actor?: string) => {
-            if (!message.checkpoint) return;
-            message.checkpoint = undefined;
-            clearTimeout(timer);
-            signal.removeEventListener('abort', abort);
-            this.update(message, { content: settle(text, checkpointVerdict(decision, actor)), components: [] });
-            resolve(decision);
-          };
-          const abort = () => finish({ action: 'continue' });
-          message.checkpoint = { nonce, details, resolve: finish,
-            steering: () => { if (!message.checkpoint) return false; clearTimeout(timer); timer = setTimeout(() => finish({ action: 'continue' }), steerHoldMs); return true; } };
-          signal.addEventListener('abort', abort, { once: true });
-        });
+        let message: Message | undefined;
+        const session = checkpointSession(text, timeoutMs, ask, signal,
+          verdict => { if (message) this.update(message, { content: settle(text, verdict), components: [] }); },
+          () => { if (message) message.checkpoint = undefined; });
+        message = this.post(channel, bot.name, { content: session.content, components: [checkpointRow(nonce, session.live) as Row] });
+        message.checkpoint = { nonce, details, resolve: session.resolve, steering: session.steering };
+        return session.decided;
       },
       askApproval: (text, signal, users = false) => {
         if (signal.aborted) return Promise.resolve(false);

@@ -9,6 +9,7 @@ import { BudgetError, callCeiling, type SpendGovernor } from './budget.js';
 import type { Telemetry } from '../telemetry/outcome.js';
 import { calibratedTokens, estimateInputTokens, estimatePayloadTokens, imageBytes, MAX_IMAGE_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES, replyRoom, wellFormedText } from './context.js';
 import { reasoningFields, samplingFor } from './reasoning.js';
+import { gateFor, type Priority } from './scheduler.js';
 
 export function piModel(config: ModelConfig, profile?: ExecutionProfile): Model<'openai-completions'> {
   return {
@@ -192,7 +193,8 @@ export function guardedStream(
   config: Config, tier: Tier, governor: SpendGovernor, telemetry: Telemetry, state: InferenceState,
   controls?: { toolChoice?: 'auto' | 'required' | 'none'; maxOutputTokens?: number; /** Replaces the tier's reply length, within the model's own limit. */ outputTokens?: number;
     /** Replaces the tier's reasoning level, as for summaries, which gain nothing from thinking. */ thinking?: ThinkingLevel;
-    /** Host-owned aggregate allowance, shared by attempts, summaries and juniors. */ admit?: () => boolean },
+    /** Host-owned aggregate allowance, shared by attempts, summaries and juniors. */ admit?: () => boolean;
+    /** Place in the model's queue (inference/scheduler.ts): 0 the instructor, 1 juniors, 2 background chatter. */ priority?: Priority },
 ): StreamFn {
   const profile = effectiveProfile(config, tier);
   const spec = modelFor(config, tier);
@@ -207,8 +209,16 @@ export function guardedStream(
   const fields = { ...sampling, ...reasoningFields(spec, thinking) };
   return (_model, context, options) => {
     const output = new AssistantMessageEventStream();
+    // Queued for the model's server before the request is made, so time spent waiting is not a stall.
     const run = async (): Promise<void> => {
       if (state.stop) throw new Error('Attempt already stopped');
+      const gate = gateFor(spec), priority = controls?.priority ?? 0, queued = performance.now();
+      const release = await gate.acquire(priority, options?.signal);
+      const waitedMs = Math.round(performance.now() - queued);
+      if (waitedMs > 100) void telemetry.event('model_queue', { tier, model: spec.id, priority, waitedMs });
+      try { await request(); } finally { release(); }
+    };
+    const request = async (): Promise<void> => {
       if (++state.turns > config.policy.limits.maxTurns) { state.stop = 'turn_limit'; throw new Error('Turn limit reached'); }
       let reservation: string | undefined;
       let completed: AssistantMessage | undefined;

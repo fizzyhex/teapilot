@@ -7,7 +7,8 @@ export interface ToolBudgetLimits { instructorCalls?: number; juniorCalls?: numb
 /** Fewer calls than this cannot work and still report, so a junior is not started with them. */
 export const juniorMinCalls = 8;
 export interface QueuedToolCall { id: string; name: string; junior?: string }
-interface Reservation { pendingCall: boolean; junior?: string; juniorCalls: number }
+/** `background`: a junior still working after its delegate_task call returned keeps its calls past the batch. */
+interface Reservation { pendingCall: boolean; junior?: string; juniorCalls: number; background?: boolean }
 /** The one policy resolver used when durable request state and the runtime allowance are created. */
 export function resolveToolBudget(config: Config, scope: { readOnly?: boolean; casual?: boolean; side?: boolean; junior?: boolean } = {}) {
   const limits = config.policy.limits;
@@ -76,7 +77,7 @@ export class RequestAllowance {
     for (const call of calls) this.reservations.set(call.id, { pendingCall: true, ...(call.name === 'delegate_task' ? { junior: call.junior } : {}), juniorCalls: 0 });
     const slots = calls.length;
     this.finishingReserve = Math.min(4, Math.max(0, capacity - slots));
-    let pool = this.juniorRemaining();
+    let pool = this.juniorRemaining() - this.backgroundHeld();
     const delegates = calls.filter(call => call.name === 'delegate_task');
     for (let index = 0; index < delegates.length; index++) {
       const call = delegates[index]!;
@@ -121,7 +122,10 @@ export class RequestAllowance {
     }
   }
   releaseReservation(id: string): void { this.reservations.delete(id); }
-  releaseReservations(): void { this.reservations.clear(); this.finishingReserve = 0; }
+  releaseReservations(): void { for (const [id, held] of this.reservations) if (!held.background) this.reservations.delete(id); this.finishingReserve = 0; }
+  /** Keeps a delegate call's reservation for its junior until releaseReservation, though the call itself has returned. */
+  holdBackground(id: string): void { const held = this.reservations.get(id); if (held) { held.background = true; held.pendingCall = false; } }
+  private backgroundHeld(): number { return [...this.reservations.values()].reduce((sum, item) => sum + (item.background ? item.juniorCalls : 0), 0); }
   private reservedCalls(): number {
     return this.finishingReserve + [...this.reservations.values()].reduce((sum, item) => sum + (item.pendingCall ? 1 : 0), 0);
   }

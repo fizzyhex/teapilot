@@ -3,7 +3,7 @@ import { casualLines, paceLines } from '../casual.js';
 import { runSession, type SessionExtension } from '../chat.js';
 import type { CheckpointView, HostDependencies, HostRequest, HostResult } from '../host.js';
 import type { CheckpointDecision } from '../agents/checkpoint.js';
-import { checkpointWaitMs } from './checkpoint.js';
+import { checkpointWaitMs, type CheckpointAsk } from './checkpoint.js';
 import { formatInterruption } from '../interruption.js';
 import { repositoryOffered, repositoryPermissions } from '../execution/grants.js';
 import type { Approval, Approve } from '../execution/policy.js';
@@ -36,7 +36,7 @@ export interface DiscordTransport {
   /** Continuation batches auto-approve after a short response window; absent transports fail closed. */
   askContinuationBudget?(text: string, signal: AbortSignal, timeoutMs?: number): Promise<'approved' | 'denied' | 'auto-approved'>;
   /** A checkpoint card: continue, steer (a form), stop, and private details. Continues by itself after `timeoutMs`. */
-  askCheckpoint?(text: string, details: string, signal: AbortSignal, timeoutMs?: number): Promise<CheckpointDecision>;
+  askCheckpoint?(text: string, details: string, signal: AbortSignal, timeoutMs?: number, ask?: CheckpointAsk): Promise<CheckpointDecision>;
   typing(): void;
   /** Posts files as attachments, with a line of text. */
   sendFiles?(text: string, files: Array<{ name: string; data: Buffer }>): Promise<string>;
@@ -219,14 +219,18 @@ export class Conversation {
     });
   };
 
-  /** Checkpoints show what is objectively done and let anyone here steer or stop; silence continues the work. */
+  /**
+   * Checkpoints show what is objectively done and let anyone here steer or stop. A routine one carries on at once and
+   * its card stays open to a late steer or stop; one with a concern waits, then takes its fallback.
+   */
   private checkpoint = async (view: CheckpointView, signal?: AbortSignal): Promise<CheckpointDecision> => {
     const ask = this.options.transport.askCheckpoint;
     if (!ask) return { action: 'continue' };
     const text = this.options.redact(`**${view.title}**\n${view.lines.map(line => `-# ${line}`).join('\n')}`);
     const signals = [this.options.request.signal, this.turn?.signal, signal].filter((value): value is AbortSignal => Boolean(value));
-    const decision = await ask(text, this.options.redact(view.details), AbortSignal.any(signals), this.options.checkpointTimeoutMs ?? checkpointWaitMs);
-    this.options.log(`${this.options.key}: checkpoint ${view.record.generation} ${decision.action}`);
+    const later = (decision: CheckpointDecision) => { this.options.log(`${this.options.key}: checkpoint ${view.record.generation} ${decision.action} (late)`); view.later(decision); };
+    const decision = await ask(text, this.options.redact(view.details), AbortSignal.any(signals), this.options.checkpointTimeoutMs ?? checkpointWaitMs, { pause: view.pause, fallback: view.fallback, later, until: view.until });
+    this.options.log(`${this.options.key}: checkpoint ${view.record.generation} ${decision.action}${view.pause ? '' : ' (routine)'}`);
     return decision;
   };
 

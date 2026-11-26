@@ -24,7 +24,8 @@ import { markWork } from './teachat/busy.js';
 import { directTier, effectiveProfile, modelFor, profileFor, thinkingFor } from './routing/execution.js';
 import { WebController } from './web/controller.js';
 import { RequestRecovery } from './agents/recovery.js';
-import { checkpointCard, checkpointDetails, continuation, needsFreshContext, renewal, withoutCheckpointNotices, Workflow, type CheckpointDecision, type CheckpointRecord, type HandoffReason } from './agents/checkpoint.js';
+import { checkpointCard, checkpointDetails, concerns, continuation, needsFreshContext, renewal, withoutCheckpointNotices, Workflow, type CheckpointDecision, type CheckpointRecord, type Concern, type HandoffReason } from './agents/checkpoint.js';
+import { Steering } from './agents/steering.js';
 import { RequestAllowance, planningCallLimit, resolveToolBudget } from './agents/allowance.js';
 import { TaskStore } from './workspace/task.js';
 import { PlanStore, compactPlan, planNotice, planText } from './workspace/plan.js';
@@ -38,6 +39,8 @@ export interface HostRequest { prompt: string; cwd: string; workload?: Workload;
   side?: boolean;
   /** The session's scratchpad folder, from the surface that owns the session. */
   scratch?: string;
+  /** Steers and stops a person sends while the request runs; a checkpoint's `later` writes here too. */
+  steering?: Steering;
   /** A host notice put before the prompt, such as why the previous request stopped. */
   notice?: string;
   /** Explicit task constraints supplied by a trusted surface; models cannot rewrite them. */
@@ -80,11 +83,26 @@ export interface HostDependencies {
   onReasoning?: (text: string) => void;
   /** Asked when search is granted mid-request but unusable; without it the request goes on without search. */
   continueWithoutSearch?: (message: string) => Promise<boolean>;
-  /** Asked at each checkpoint; without it, work continues. Surfaces should not hold it open for long. */
+  /**
+   * Called at each checkpoint; without it, work continues. Answer at once unless `view.pause`: the work waits for the
+   * answer. A steer or stop that comes later goes through `view.later`.
+   */
   onCheckpoint?: (checkpoint: CheckpointView, signal?: AbortSignal) => Promise<CheckpointDecision>;
 }
 /** A checkpoint as surfaces show it: a title and a few lines, with the full record behind details. */
-export interface CheckpointView { record: CheckpointRecord; title: string; lines: string[]; details: string }
+export interface CheckpointView {
+  record: CheckpointRecord; title: string; lines: string[]; details: string;
+  /** Why this one is worth a person's attention; empty for a routine one. */
+  concerns: Concern[];
+  /** Whether to wait for a person (policy.checkpoints.pause); otherwise answer continue at once. */
+  pause: boolean;
+  /** What a paused checkpoint nobody answers should do: a stall parks, anything else carries on. */
+  fallback: 'continue' | 'stop';
+  /** A steer or stop sent after the work moved on: delivered before the next model call, or at the next checkpoint. */
+  later: (decision: CheckpointDecision) => void;
+  /** Aborted once this checkpoint is no longer the latest, or the request has finished. */
+  until: AbortSignal;
+}
 
 export async function runHost(config: Config, request: HostRequest, dependencies: HostDependencies): Promise<HostResult> {
   if (config.routingMode === 'direct' && !request.workload && !request.authorization) throw new Error('Direct routing requires teapilot ask or teapilot code.');
@@ -123,6 +141,10 @@ export async function runHost(config: Config, request: HostRequest, dependencies
   // URLs the user wrote or earlier tools returned may be read; anything the model composes may not.
   const web = new WebController(config, { event: (type, fields) => telemetry.event(type, fields) });
   const recovery = new RequestRecovery();
+  const steering = request.steering ?? new Steering();
+  let asking: Promise<void> = Promise.resolve();
+  // The latest checkpoint's card stays open to a late steer or stop until the next one, or the end of the request.
+  let card: AbortController | undefined;
   // Checkpoints need an orchestrator that keeps working; side questions and read-only proposals never hand off.
   // Uncapped unless configured: spend, permissions and cancellation still bound the request.
   const checkpointLimit = config.policy.limits.maxCheckpoints ?? Infinity;
@@ -237,6 +259,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
   /** The last failure handed off, so a failure straight after it ends the request rather than looping. */
   let failedOver: { reason: HandoffReason; generation: number } | undefined;
   const finish = async (success: boolean, status: string, text: string): Promise<HostResult> => {
+    card?.abort();
     if (!success && request.signal?.aborted) status = 'cancelled';
     // All abort exits use the same acknowledgement, including stops between attempts.
     if (status === 'cancelled') text = incomplete({ ...previous, success: false, text: previous?.text ?? '', turns: 0, toolCalls: 0, stopped: 'cancelled', check });
@@ -259,6 +282,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     // Research and reads remain in the transcript/evidence store; replaying them can reintroduce an old full plan.
     const steps = historyText ? undefined : result.steps;
     await telemetry.event('request_end', { success, status, capability: selected, spentUsd: result.spentUsd, attempts });
+    await telemetry.settled();
     task?.finish(status);
     return { ...result, steps, ...(historyText ? { historyText } : {}), ...(task ? { taskId } : {}) };
   };
@@ -427,7 +451,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       if (parked && flow?.parked) { flow.save({ ...flow.parked, status: 'resumed' }); flow.parked = undefined; }
       const attempt = (prompt: string, resume: Resume | undefined, carrySkills?: string[]) => runAttempt({
         allowance: recovery.allowance ??= new RequestAllowance({ calls: request.readOnly ? Math.min(config.policy.limits.maxToolCalls, config.policy.limits.planningToolCalls ?? planningCallLimit) : config.policy.limits.maxToolCalls, modelCalls: config.policy.limits.maxTurns * (config.policy.escalation.maxEscalations + 1), timeoutMs: config.policy.limits.attemptTimeoutMs * (config.policy.escalation.maxEscalations + 1), delegations: config.policy.limits.maxJuniorTurns ?? 6 }, task, budgetLimits),
-        workflow: flow, config, skillCatalog, workload, tier, cwd, web: request.authorization ? activePermissions.includes('web.search') : Boolean(request.web), budget, telemetry, recovery, task, taskId: task ? taskId : undefined, readOnly: request.readOnly,
+        workflow: flow, steering, config, skillCatalog, workload, tier, cwd, web: request.authorization ? activePermissions.includes('web.search') : Boolean(request.web), budget, telemetry, recovery, task, taskId: task ? taskId : undefined, readOnly: request.readOnly,
         mode: request.mode, conversational: request.conversational, side: request.side, casual, authorization: request.authorization, access: request.access, play: request.play, workspace: request.workspace,
         currentRequest: userRequest,
         expectsPlan: request.planAction === 'new' || request.planAction === 'revise',
@@ -446,8 +470,11 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         unresolvedChecks: previous?.unresolvedChecks, searchUnavailable: searchDisabled, webController: web, scratch: request.scratch, attempt: attempts - 1, requestText: currentPrompt,
         // Each attempt fits earlier turns, with their steps, to its own model's context.
         history: request.history, onEvent: dependencies.onEvent, onActivity: dependencies.onActivity, onReasoning: dependencies.onReasoning, beforeMutation: dependencies.beforeMutation,
+        // One question at a time: a background junior and its instructor can both need an answer.
         approve: async approval => {
-          const approved = await dependencies.approve(approval);
+          const turn = asking.then(() => dependencies.approve(approval));
+          asking = turn.then(() => undefined, () => undefined);
+          const approved = await turn;
           await telemetry.event('approval', { kind: approval.kind, approved });
           return approved;
         },
@@ -483,10 +510,21 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           }
           const record: CheckpointRecord | undefined = flow && !request.signal?.aborted && !accessFailure ? previous.checkpoint ?? await forcedCheckpoint(flow, previous) : undefined;
           if (!record) break;
-          const view: CheckpointView = { record, ...checkpointCard(record), details: checkpointDetails(record, flow!.path(record)) };
-          dependencies.onEvent?.({ type: 'checkpoint', generation: record.generation, title: view.title, lines: view.lines, forced: record.host.forced });
-          const decision: CheckpointDecision = await dependencies.onCheckpoint?.(view, request.signal).catch(() => ({ action: 'continue' as const })) ?? { action: 'continue' };
-          await telemetry.event('checkpoint_decision', { generation: record.generation, action: decision.action, forced: record.host.forced });
+          const settings = config.policy.checkpoints;
+          const raised = concerns(record, flow!.previous, { every: settings?.every });
+          // A pause the person asked for is already their answer.
+          const asked = record.host.reason === 'user_stop';
+          const pause = !asked && (settings?.pause === 'always' || ((settings?.pause ?? 'concern') === 'concern' && raised.length > 0));
+          card?.abort(); card = new AbortController();
+          const view: CheckpointView = {
+            record, ...checkpointCard(record, raised), details: checkpointDetails(record, flow!.path(record)), concerns: raised, pause,
+            fallback: raised.some(concern => concern.kind === 'stalled') ? 'stop' : 'continue',
+            later: late => { if (late.action === 'steer') steering.steer(late.text); else if (late.action === 'stop') steering.stop(); },
+            until: card.signal,
+          };
+          dependencies.onEvent?.({ type: 'checkpoint', generation: record.generation, title: view.title, lines: view.lines, forced: record.host.forced, concerns: raised.map(concern => concern.kind), pause });
+          const decision: CheckpointDecision = asked ? { action: 'stop' } : await dependencies.onCheckpoint?.(view, request.signal).catch(() => ({ action: 'continue' as const })) ?? { action: 'continue' };
+          await telemetry.event('checkpoint_decision', { generation: record.generation, action: decision.action, forced: record.host.forced, pause, concerns: raised.map(concern => concern.kind) });
           if (request.signal?.aborted) return await finish(false, 'cancelled', 'Request cancelled.');
           if (decision.action === 'stop') {
             flow!.save({ ...record, status: 'parked' });

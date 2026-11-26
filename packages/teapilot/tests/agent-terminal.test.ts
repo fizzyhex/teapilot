@@ -70,3 +70,39 @@ it.skipIf(!pty)('drives an interactive code session through a real approval prom
   expect((await term(['stop', name])).code).toBe(0);
   expect(existsSync(join(tmpdir(), 'teapilot-term', `${name}.json`))).toBe(false);
 }, 120_000);
+
+it.skipIf(!pty)('steers a running request with a key, as a user would', async () => {
+  const f = await fixture(); cleanup.push(f.cleanup);
+  await writeFile(join(f.cwd, 'notes.txt'), 'notes');
+  let calls = 0, steered = false;
+  const server = await mockServer(async (body, request, response) => {
+    if (request.url === '/jev') return jev(response, 'coder.normal');
+    if (request.url?.endsWith('/models')) { response.end(JSON.stringify({ data: [{ id: 'fast-test' }, { id: 'capable-test' }] })); return; }
+    // Slow reads keep the request running until the steer reaches the model.
+    steered ||= JSON.stringify(body.messages ?? []).includes('[steer] the user added: use tabs');
+    if (steered) return completion(response, { text: 'Steered and finished.' });
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    completion(response, { tool: { name: 'read', arguments: { path: 'notes.txt', offset: ++calls } } });
+  }); cleanup.push(server.close);
+  await writeFile(join(f.cwd, 'models.json'), JSON.stringify(f.config.models));
+  await writeFile(join(f.cwd, 'policy.json'), JSON.stringify(f.config.policy));
+  const env = {
+    TEAPILOT_MODELS_FILE: join(f.cwd, 'models.json'), TEAPILOT_POLICY_FILE: join(f.cwd, 'policy.json'), TEAPILOT_STATE_DIR: f.config.stateDir,
+    JEV_PROVIDER: 'typesafe', TYPESAFE_API_KEY: 'never-log-this-secret', JEV_API_URL: `${server.url}/jev`,
+    FAST_BASE_URL: `${server.url}/v1`, CAPABLE_BASE_URL: `${server.url}/v1`, TEAPILOT_NO_MOTION: '1',
+  };
+  const name = `vitest-steer-${process.pid}`;
+  cleanup.push(() => term(['stop', name]));
+  expect((await term(['start', '--name', name, '--cwd', f.cwd, '--', 'code', '--config-dir', f.cwd, 'read the notes'], env)).code).toBe(0);
+  expect((await term(['wait', name, '--for', 'Running|read', '--timeout', '60'])).code).toBe(0);
+  await term(['send', name, 's']);
+  expect((await term(['wait', name, '--for', 'steer', '--timeout', '30'])).code).toBe(0);
+  await term(['send', name, 'use tabs', '--enter']);
+  expect((await term(['wait', name, '--for', 'steer sent', '--timeout', '30'])).code).toBe(0);
+  const done = await term(['wait', name, '--for', '^Result: ', '--timeout', '60']);
+  expect(done.code, done.stdout).toBe(0);
+  expect(done.stdout).toContain('Steered and finished.');
+  // The keyboard is the composer's again afterwards.
+  await term(['send', name, '/exit', '--submit']);
+  expect((await term(['wait', name, '--for', 'no such output', '--timeout', '30'])).code).toBe(3);
+}, 180_000);

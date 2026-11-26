@@ -46,6 +46,8 @@ const modelSchema = z.object({
   supportsUsage: z.boolean().default(true), temperature: z.number().min(0).max(2).optional(),
   sampling: thinkingSamplingSchema.optional(),
   reasoningEfforts: z.array(effort).min(1).default(['off']), reasoning: reasoningSchema.optional(), compatibility: z.boolean().default(false),
+  /** Requests its server runs at once; teapilot queues the rest, its own work first (inference/scheduler.ts). 1 when unset. */
+  concurrency: z.number().int().min(1).max(64).optional(),
 }).strict().refine(m => m.maxOutputTokens + 2048 < m.contextTokens, 'Context must leave room for input')
   .refine(m => !m.reasoning || m.reasoningEfforts.every(level => level === 'off' || m.reasoning!.values[level]), 'Every verified reasoning level needs a value in the reasoning protocol');
 
@@ -63,6 +65,7 @@ export const modelsSchema = canonicalModelsSchema;
 export type CanonicalModels = z.infer<typeof canonicalModelsSchema>;
 export type ModelSet = CanonicalModels;
 
+const juniorRun = z.object({ model: z.enum(physicalModels).optional(), thinking: effort.optional() }).strict();
 export const policySchema = z.object({
   router: z.object({ min_confidence: z.number().min(0).max(1), allowed_risk_levels: z.array(z.enum(['low', 'medium', 'high', 'critical'])), confirmation_risk_levels: z.array(z.enum(['low', 'medium', 'high', 'critical'])), require_verified_candidates: z.boolean() }).strict(),
   permissions: z.array(z.enum(['inference', 'repository.read', 'repository.write', 'repository.shell', 'web.search', 'discord.play'])),
@@ -76,9 +79,21 @@ export const policySchema = z.object({
      /** Tool calls all juniors of one request share, apart from maxToolCalls; maxToolCalls when unset. */
      juniorPoolCalls: z.number().int().min(0).max(300).optional(),
      /** Fresh orchestrators one request may hand off to (agents/checkpoint.ts); unlimited when unset, 0 turns checkpoints off. */
-     maxCheckpoints: z.number().int().min(0).optional() }).strict(),
+     maxCheckpoints: z.number().int().min(0).optional(),
+     /** Research and test juniors that may work in the background at once (delegate_task background); 2 when unset, 0 turns it off. */
+     maxBackgroundJuniors: z.number().int().min(0).max(8).optional() }).strict(),
   escalation: z.object({ maxEscalations: z.number().int().min(0).max(3), consecutiveFailures: z.number().int().min(1).max(10), repeatedToolCalls: z.number().int().min(2).max(10) }).strict(),
   execution: z.object({ trustedCommands: z.array(z.string().min(1)), largeOverwriteBytes: z.number().int().min(1) }).strict(),
+  /**
+   * When a checkpoint waits for a person (agents/checkpoint.ts concerns): only on a concern (the default), at every one,
+   * or never. `every` adds a check-in every N checkpoints; `waitMs` is how long a terminal waits before its fallback.
+   */
+  checkpoints: z.object({ pause: z.enum(['concern', 'always', 'never']).default('concern'), every: z.number().int().min(1).optional(), waitMs: z.number().int().min(10_000).max(86_400_000).optional() }).strict().optional(),
+  /**
+   * Juniors by agent_type (agents/delegate.ts juniorProfile): the physical model and reasoning level each runs on.
+   * Unset fields follow the instructor; a model or level that is unavailable is ignored.
+   */
+  juniors: z.object({ research: juniorRun, write: juniorRun, test: juniorRun }).partial().strict().optional(),
   /** deepEffort: the reasoning level the deep tier runs (medium unless xhigh is opted into). */
   reasoning: z.object({ deepEffort: z.enum(['medium', 'xhigh']) }).strict().optional(),
 }).strict();

@@ -9,7 +9,16 @@ export class Telemetry {
     for (const secret of this.secrets.filter(Boolean).sort((a, b) => b.length - a.length)) value = value.split(secret).join('[REDACTED]');
     return value.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+/gi, 'Bearer [REDACTED]');
   }
-  async event(type: string, fields: Record<string, unknown>): Promise<void> {
+  private writing = new Set<Promise<void>>();
+  /** Events may be logged without waiting for them; a request's end waits for those still being written. */
+  event(type: string, fields: Record<string, unknown>): Promise<void> {
+    const write = this.write(type, fields);
+    this.writing.add(write);
+    void write.catch(() => undefined).finally(() => this.writing.delete(write));
+    return write;
+  }
+  async settled(): Promise<void> { await Promise.allSettled([...this.writing]); }
+  private async write(type: string, fields: Record<string, unknown>): Promise<void> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await appendFile(join(this.directory, 'outcomes.jsonl'), this.redact(JSON.stringify({ at: new Date().toISOString(), requestId: this.requestId, type, ...fields })) + '\n', { mode: 0o600 });
     this.sink?.(JSON.parse(this.redact(JSON.stringify({ type, requestId: this.requestId, ...fields }))));

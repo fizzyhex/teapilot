@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runHost, type CheckpointView } from '../src/host.js';
-import { checkpointCard, continuation, latest, needsFreshContext, renewal, taskwriteTool, workflowTasks, Workflow, type CheckpointDecision } from '../src/agents/checkpoint.js';
+import { checkpointCard, concerns, continuation, latest, needsFreshContext, renewal, taskwriteTool, workflowTasks, Workflow, type CheckpointDecision, type CheckpointRecord } from '../src/agents/checkpoint.js';
+import { Steering } from '../src/agents/steering.js';
 import { completion, events, fixture, jev, mockServer, type Handler } from './helpers.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -407,5 +408,139 @@ describe('checkpoints through the host', () => {
     const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch }, { approve: async () => true, onCheckpoint });
     expect(result.status).toBe('tool_limit');
     expect(onCheckpoint).not.toHaveBeenCalled();
+  });
+});
+
+describe('checkpoints that ask only on a concern', () => {
+  const record = (host: Partial<CheckpointRecord['host']> = {}, extra: Partial<CheckpointRecord> = {}): CheckpointRecord => ({
+    version: 1, id: 'x', generation: 2, sequence: 2, at: 0, requestId: 'r', status: 'continued', juniors: [],
+    host: { reason: 'tool_calls', forced: false, attempts: 1, tasks: [], failures: [], unknown: [], skills: [], ...host }, ...extra,
+  });
+
+  it.each([
+    ['a routine handoff', record(), []],
+    ['a forced handoff at the end of a window', record({ forced: true }), []],
+    ['a first stall, which only nudges the agent', record({ stalled: 1 }), []],
+    ['a second stall', record({ stalled: 2 }), ['stalled']],
+    ['a failure the host handed off', record({ forced: true, reason: 'ineffective_calls' }), ['failure']],
+    ['an unknown outcome', record({ unknown: [{ tool: 'bash', call: 'bash "npm publish"' }] }), ['unknown_outcome']],
+    ['the same call failing twice', record({ failures: [{ tool: 'bash', call: 'bash "npm test"' }, { tool: 'bash', call: 'bash "npm test"' }] }), ['repeated_failure']],
+    ['a junior that needs input', record({ tasks: [{ id: 't1', label: 'x', state: 'blocked', blocker: { reason: 'no key', needsInput: true } }] }), ['needs_input']],
+  ] as const)('%s', (_name, value, kinds) => {
+    expect(concerns(value).map(concern => concern.kind)).toEqual(kinds);
+  });
+
+  it('asks when a handoff repeats the last one, or at a configured cadence', () => {
+    const handoff = { status: 'tests still fail in parser', next: 'fix the parser test in src/parse.ts' };
+    const previous = record({}, { handoff, generation: 1 });
+    // Without a repository a repeated handoff is the only sign; with one, it confirms a first stall.
+    expect(concerns(record({}, { handoff }), previous).map(concern => concern.kind)).toEqual(['stalled']);
+    expect(concerns(record({ stalled: 1 }, { handoff }), previous).map(concern => concern.kind)).toEqual(['stalled']);
+    expect(concerns(record({ stalled: 0 }, { handoff }), previous)).toEqual([]);
+    expect(concerns(record({}, { handoff: { status: 'parser fixed', next: 'add the docs page' } }), previous)).toEqual([]);
+    expect(concerns(record(), undefined, { every: 2 }).map(concern => concern.kind)).toEqual(['cadence']);
+    expect(checkpointCard(record({ stalled: 2 }), concerns(record({ stalled: 2 }))).lines[0]).toBe('⚠ no progress across 3 checkpoints');
+  });
+
+  it('counts checkpoints without progress, and nudges the agent at the first', async () => {
+    const root = await folder();
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
+    git('init', '-q', '-b', 'main'); await writeFile(join(root, 'a.txt'), 'a'); git('add', '-A'); git('commit', '-qm', 'start');
+    const scratch = join(root, '.tmp-scratchpad');
+    const flow = new Workflow('r', Infinity, scratch);
+    await flow.useRoot(root);
+    await writeFile(join(root, 'new.txt'), 'draft');
+    const handoff = { status: 's', next: 'n' };
+    expect((await flow.checkpoint({ reason: 'tool_calls', forced: false, attempts: 1, handoff })).host.stalled).toBe(0);
+    const first = await flow.checkpoint({ reason: 'tool_calls', forced: false, attempts: 1, handoff });
+    expect(first.host.stalled).toBe(1);
+    expect(renewal(first)).toContain('no progress since checkpoint 1: no new commits, file or task changes.');
+    expect((await flow.checkpoint({ reason: 'tool_calls', forced: false, attempts: 1, handoff })).host.stalled).toBe(2);
+    // Writing to an untracked file is progress too.
+    await writeFile(join(root, 'new.txt'), 'draft, longer');
+    const moved = await flow.checkpoint({ reason: 'tool_calls', forced: false, attempts: 1, handoff });
+    expect(moved.host.stalled).toBe(0);
+    expect(renewal(moved)).not.toContain('no progress');
+  });
+
+  /** An orchestrator that reads, checkpoints when asked, then answers in the next generation. */
+  const working = (bodies: any[]): Handler => (body, req, res) => {
+    if (req.url === '/jev') return jev(res, 'coder.normal');
+    if (req.url?.endsWith('/models')) { res.end('{}'); return; }
+    bodies.push(body);
+    if (generation(body)) return completion(res, { text: 'done.' });
+    if (toolNames(body).includes('checkpoint')) return completion(res, { tool: { name: 'checkpoint', arguments: { status: 's', next: 'n' } } });
+    if (toolNames(body).length === 0) return completion(res, { text: 'wrapped up.' });
+    read(res, body);
+  };
+
+  it('carries on past a routine checkpoint, unless policy asks at every one', async () => {
+    for (const pause of ['concern', 'always'] as const) {
+      const f = await setup(working([]));
+      f.config.policy.checkpoints = { pause };
+      const views: CheckpointView[] = [];
+      await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch }, { approve: async () => true, onCheckpoint: async view => { views.push(view); return { action: 'continue' }; } });
+      expect(views).toHaveLength(1);
+      expect(views[0]).toMatchObject({ pause: pause === 'always', concerns: [], fallback: 'continue' });
+      expect(views[0]!.until.aborted).toBe(true);
+    }
+  });
+
+  it('delivers a steer sent while work runs, before the next model call', async () => {
+    const bodies: any[] = [];
+    const f = await setup(working(bodies));
+    const steering = new Steering();
+    let steered = false;
+    await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch, steering }, {
+      approve: async () => true,
+      onEvent: event => { if (!steered && event.type === 'tool_execution_end') { steered = true; steering.steer('use tabs, not spaces'); } },
+    });
+    expect(bodies.findIndex(body => sent(body).includes('[steer] the user added: use tabs, not spaces'))).toBe(1);
+    // Delivered once, and kept in the conversation from then on.
+    expect(sent(bodies.at(-1)).match(/\[steer\] the user added/g)).toHaveLength(1);
+  });
+
+  it('pauses at the next checkpoint when asked, and parks without asking again', async () => {
+    const bodies: any[] = [];
+    const f = await setup(working(bodies));
+    const steering = new Steering();
+    const onCheckpoint = vi.fn(async (): Promise<CheckpointDecision> => ({ action: 'continue' }));
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch, steering }, {
+      approve: async () => true, onCheckpoint,
+      onEvent: event => { if (event.type === 'tool_execution_end') steering.stop(); },
+    });
+    expect(result).toMatchObject({ success: false, status: 'parked' });
+    expect(onCheckpoint).not.toHaveBeenCalled();
+    expect(sent(bodies.find(body => toolNames(body).includes('checkpoint')))).toContain('[checkpoint due] the user asked you to pause');
+    expect(latest(f.scratch)).toMatchObject({ status: 'parked', host: { reason: 'user_stop' } });
+  });
+
+  it('wraps up on a stop where there are no checkpoints', async () => {
+    const bodies: any[] = [];
+    const f = await setup(working(bodies));
+    f.config.policy.limits.maxCheckpoints = 0;
+    const steering = new Steering();
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch, steering }, {
+      approve: async () => true, onEvent: event => { if (event.type === 'tool_execution_end') steering.stop(); },
+    });
+    expect(result).toMatchObject({ success: true, text: expect.stringContaining('wrapped up.') });
+    expect(sent(bodies.at(-1))).toContain('the user asked you to wrap up');
+  });
+
+  it('lets a late steer reach the work through a routine card', async () => {
+    const f = await setup((body, req, res) => {
+      if (req.url === '/jev') return jev(res, 'coder.normal');
+      if (req.url?.endsWith('/models')) { res.end('{}'); return; }
+      // The renewed orchestrator keeps reading until the steer reaches it.
+      if (generation(body) && sent(body).includes('[steer] the user added: use tabs')) return completion(res, { text: 'done with tabs.' });
+      if (toolNames(body).includes('checkpoint')) return completion(res, { tool: { name: 'checkpoint', arguments: { status: 's', next: 'n' } } });
+      read(res, body);
+    });
+    f.config.policy.limits.maxToolCalls = 40;
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch }, {
+      approve: async () => true,
+      onCheckpoint: async view => { expect(view.pause).toBe(false); view.later({ action: 'steer', text: 'use tabs' }); return { action: 'continue' }; },
+    });
+    expect(result.text).toContain('done with tabs.');
   });
 });

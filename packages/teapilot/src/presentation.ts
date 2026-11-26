@@ -255,7 +255,7 @@ export class TerminalPresentation implements ActivityUI {
     if (!this.eligible() || (this.messageOpen && this.literal)) return;
     const frame = this.playback.frame;
     if (!frame || !this.current || this.tail) return;
-    const rows = [...frame.split('\n'), this.label().slice(0, process.stderr.columns - 1)];
+    const rows = [...frame.split('\n'), `${this.label()}${this.hint && !this.prompt ? `  · ${this.hint}` : ''}`.slice(0, process.stderr.columns - 1)];
     if (!this.artRows.length) {
       // A block is allocated only when a clip starts, never inside a response.
       if (!this.fresh || this.messageOpen) return;
@@ -306,6 +306,8 @@ export class TerminalPresentation implements ActivityUI {
       this.scopes = this.scopes.filter(item => item !== scope); this.update();
     };
   };
+  /** Keys that work while the request runs, shown after the activity label. */
+  hint?: string;
   start(): void { this.casual = false; this.setActivity({ kind: 'waiting', label: 'Preparing request...' }); }
   pause(): void { this.base = undefined; this.scopes = []; this.current = undefined; this.clipKind = undefined; this.collapse(); }
   suspend = (): (() => void) => {
@@ -461,7 +463,8 @@ export class TerminalPresentation implements ActivityUI {
     else if (event.type === 'checkpoint' && Array.isArray(event.lines)) {
       this.endMessage(); this.clipKind = undefined; this.collapse();
       this.write(`\n${paint(String(event.title), '1;36', this.colour)}\n${(event.lines as string[]).map(line => paint(`  ${line}`, '2', this.colour)).join('\n')}\n`);
-    } else if (event.type === 'compaction' || event.type === 'compaction_failed') this.write(`${paint(describeCompaction(event), '2', this.colour)}\n`);
+    } else if (event.type === 'junior_done') this.write(`${paint(`${String(event.junior)} finished ${event.task ? String(event.task) : String(event.label)}${typeof event.status === 'string' ? `: ${event.status.replaceAll('_', ' ')}` : ''}`, '2', this.colour)}\n`);
+    else if (event.type === 'compaction' || event.type === 'compaction_failed') this.write(`${paint(describeCompaction(event), '2', this.colour)}\n`);
     else if (event.type === 'tip') this.write(`${paint(describeTip(event), '2', this.colour)}\n`);
     else if (event.type === 'request_end' || event.type === 'request_error') this.pause();
   }
