@@ -24,6 +24,22 @@ it('leaves workspace and delegation workflow advice to skills and project instru
   expect(pick({ tool: 'delegate_task', repository: true })).toBeUndefined();
 });
 
+it('asks for a multi-angle check once blender runs', () => {
+  expect(pick({ tool: 'bash', command: '"/c/Program Files/Blender Foundation/Blender 5.2/blender.exe" -b --python scene.py' })).toBe('checkModel');
+  expect(pick({ tool: 'bash', command: 'blender --background castle.blend --python render.py 2>&1 | tail' })).toBe('checkModel');
+  expect(pick({ tool: 'bash', command: 'blender -b --python scene.py', succeeded: false })).toBeUndefined();
+  expect(pick({ tool: 'bash', command: 'ls ~/blender-notes && cat blender_tips.md' })).toBeUndefined();
+  expect(pick({ tool: 'bash', command: 'blender -b --python scene.py' }, ['checkModel'])).toBeUndefined();
+});
+
+it('points local images at read rather than the browser', () => {
+  const tools = new Set(['read', 'page_view']);
+  expect(pick({ tool: 'page_view', path: 'C:/work/render.png', tools })).toBe('readImage');
+  expect(pick({ tool: 'page_view', path: 'index.html', tools })).toBeUndefined();
+  expect(pick({ tool: 'page_view', path: 'https://example.com/a.png', tools })).toBeUndefined();
+  expect(pick({ tool: 'page_view', path: 'render.png', tools: new Set(['page_view']) })).toBeUndefined();
+});
+
 it('uses bounded task state for pressure and never asks a read-only model to write notes', () => {
   const state = pickTip(call({ tool: 'read', pressure: true, tools: new Set(['read', 'task_state']) }), () => false);
   expect(state?.content).toContain('task_state');

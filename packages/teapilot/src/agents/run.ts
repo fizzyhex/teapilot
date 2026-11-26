@@ -834,7 +834,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       const note = paging ?? evidence.warning ?? continueNote;
       const written = args as { content?: unknown; edits?: Array<{ newText?: unknown }> };
       const tip = tipping ? pickTip({
-        tool: toolCall.name, path: data.path, succeeded: !isError, scratch: Boolean(data.path && activePathPolicy().inScratch(data.path)), pressure: nearCompaction,
+        tool: toolCall.name, path: data.path, command: typeof data.command === 'string' ? data.command : undefined, succeeded: !isError, scratch: Boolean(data.path && activePathPolicy().inScratch(data.path)), pressure: nearCompaction,
         content: typeof written.content === 'string' ? written.content : Array.isArray(written.edits) ? written.edits.map(edit => String(edit?.newText ?? '')).join('\n') : undefined,
         tools: new Set((sent.tools ?? []).map(tool => tool.name)),
         repository: ownFiles && workspaceFolder !== undefined && hasRepository(workspaceFolder),

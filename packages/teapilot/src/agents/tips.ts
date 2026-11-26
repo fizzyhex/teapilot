@@ -12,6 +12,8 @@ export interface TipCall {
   path?: string;
   /** What the call wrote: a write's content, or an edit's replacement text. */
   content?: string;
+  /** A shell call's command. */
+  command?: string;
   succeeded: boolean;
   /** The path is in the session's scratchpad. */
   scratch: boolean;
@@ -26,6 +28,9 @@ export interface Tip { name: string; content: string; when: (call: TipCall) => b
 
 const extension = (path: string | undefined) => /\.([a-z0-9]+)$/i.exec(path ?? '')?.[1]?.toLowerCase();
 const changes = (call: TipCall) => call.succeeded && (call.tool === 'write' || call.tool === 'edit');
+const images = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
+/** A shell call that runs Blender (blender, blender.exe, or a quoted path ending in either). */
+const runsBlender = (call: TipCall) => call.tool === 'bash' && call.succeeded && /(^|[\s/\\"'])blender(\.exe)?["']?(\s|$)/i.test(call.command ?? '');
 
 /** In priority order: a call gets the first tip that fits and has not been given. */
 export const TIPS: readonly Tip[] = [
@@ -37,6 +42,14 @@ export const TIPS: readonly Tip[] = [
   {
     name: 'checkPage', content: '`page_view` shows the page in a real browser, with its errors; `page_act` runs js in it with real input. look before saying it works.',
     when: call => changes(call) && ['html', 'htm', 'css'].includes(extension(call.path) ?? '') && call.tools.has('page_view'),
+  },
+  {
+    name: 'checkModel', content: 'blender is z-up. models get missed from one angle: render small labelled views (front, side, back, top, below) into one contact sheet and read it before calling the work done.',
+    when: runsBlender,
+  },
+  {
+    name: 'readImage', content: '`read` opens a local image directly; `page_view` is for web pages.',
+    when: call => call.tool === 'page_view' && call.succeeded && images.includes(extension(call.path) ?? '') && !/^https?:/i.test(call.path ?? '') && call.tools.has('read'),
   },
   { name: 'takeNotes', content: 'context is nearly full: keep only unresolved steps and source-backed findings in `task_state`; retrieve older evidence by ID rather than replaying transcripts.', when: call => call.pressure && call.tools.has('task_state') },
   { name: 'takeNotes', content: 'your context window is nearly full: maintain a brief `markdown` document for yourself to keep track of tasks, blockers and further work.', when: call => call.pressure && !call.tools.has('task_state') && call.tools.has('write') },
