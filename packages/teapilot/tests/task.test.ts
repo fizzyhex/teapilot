@@ -21,7 +21,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const cleanup of cleanups.spl
 async function setup() {
   const f = await fixture(); cleanups.push(f.cleanup);
   f.config.taskState = { enabled: true };
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'explicit-scope', 'original objective', scratch, text => text.replaceAll('private-token', '[REDACTED]'));
   task.startRequest('request-1', { calls: 100, modelCalls: 100, timeoutMs: 60_000 });
@@ -493,7 +493,7 @@ it('keeps proposal mode request-local so an approved follow-up is not permanentl
 
 it('projects host-observed sources even when the model never writes steps or claims', async () => {
   const f = await setup();
-  const old = f.task.begin(instructor, 'read', { path: '.scratch/juniors/junior-old/outputs/bash-1.txt' })!;
+  const old = f.task.begin(instructor, 'read', { path: '.tmp-scratchpad/juniors/junior-old/outputs/bash-1.txt' })!;
   f.task.settle(old, false, 'historical door code', 'saved-output');
   const current = f.task.begin(instructor, 'read', { path: 'apps/game.js' })!;
   f.task.settle(current, false, 'current floor/wall-only source', 'file');
@@ -514,7 +514,7 @@ it('does not let repeated historical reads displace direct source and discovery 
   const lookup = f.task.begin(instructor, 'find', { path: '.', pattern: '**/reference*' })!;
   f.task.settle(lookup, false, 'no files found', 'inventory');
   for (let index = 0; index < 8; index++) {
-    const old = f.task.begin(instructor, 'read', { path: `.scratch/outputs/bash-${index}.txt` })!;
+    const old = f.task.begin(instructor, 'read', { path: `.tmp-scratchpad/outputs/bash-${index}.txt` })!;
     f.task.settle(old, false, 'old output', 'saved-output');
   }
   const view = JSON.parse(f.task.project(instructor));

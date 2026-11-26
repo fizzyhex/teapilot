@@ -137,7 +137,7 @@ const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ign
 
 it.skipIf(!bin)('views a workspace page, runs scripts with real input and reports what went wrong', { timeout: 120_000 }, async () => {
   const f = await fixture(); cleanups.push(closePages, f.cleanup);
-  const scratch = join(f.cwd, '.scratch');
+  const scratch = join(f.cwd, '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   await writeFile(join(f.cwd, 'index.html'), `<!doctype html><title>counter</title><link rel="stylesheet" href="/gone.css">
 <h1>count <span id="n">0</span></h1><button id="reset">reset</button>

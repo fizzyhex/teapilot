@@ -16,7 +16,7 @@ const storageShim = `<script>(()=>{for(const name of['localStorage','sessionStor
 
 /** Whether a workspace file is part of what a site link serves: never the scratchpad's working files or internal folders. */
 export function servedName(name: string): boolean {
-  if (name.startsWith('.scratch/')) return name.startsWith('.scratch/user-attachments/') && !name.slice(26).split('/').some(part => part.startsWith('.'));
+  if (name.startsWith('.tmp-scratchpad/')) return name.startsWith('.tmp-scratchpad/user-attachments/') && !name.slice('.tmp-scratchpad/user-attachments/'.length).split('/').some(part => part.startsWith('.'));
   return !internal(name);
 }
 

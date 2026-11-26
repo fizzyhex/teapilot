@@ -228,12 +228,12 @@ it('gives repeated equivalent inspection one recovery opportunity and invalidate
   expect(check.lastCheck).toBeUndefined();
   // Editing a scratchpad script between runs makes the next run a new experiment, though it changes nothing in the project.
   const scratch = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 }, [], path => path.startsWith('/s/'));
-  scratch.observe('bash', { command: 'python .scratch/fit.py' }, false, 'error');
+  scratch.observe('bash', { command: 'python .tmp-scratchpad/fit.py' }, false, 'error');
   scratch.observe('edit', { path: '/s/fit.py' }, false);
-  scratch.observe('bash', { command: 'python .scratch/fit.py' }, false, 'error');
+  scratch.observe('bash', { command: 'python .tmp-scratchpad/fit.py' }, false, 'error');
   expect(scratch.reason).toBeUndefined();
   expect(scratch.changedFiles.size).toBe(0);
-  scratch.observe('bash', { command: 'python .scratch/fit.py' }, false, 'error');
+  scratch.observe('bash', { command: 'python .tmp-scratchpad/fit.py' }, false, 'error');
   expect(scratch.reason).toBe('ineffective_calls');
 });
 
@@ -245,8 +245,8 @@ it('stops on the same error repeating, whatever the arguments, until a project e
   evidence.observe('edit', { path: 'package.json' }, false);
   evidence.observe('bash', { command: 'npm tset ' }, true, 'npm: command not found');
   expect(evidence.reason).toBeUndefined();
-  evidence.observe('bash', { command: 'npm tset --x' }, true, 'npm: command not found\nFull output saved to .scratch/a.log');
-  evidence.observe('bash', { command: 'npm tset --y' }, true, 'npm: command not found\nFull output saved to .scratch/b.log');
+  evidence.observe('bash', { command: 'npm tset --x' }, true, 'npm: command not found\nFull output saved to .tmp-scratchpad/a.log');
+  evidence.observe('bash', { command: 'npm tset --y' }, true, 'npm: command not found\nFull output saved to .tmp-scratchpad/b.log');
   expect(evidence.reason).toBe('tool_failures');
   expect(evidence.failedCalls.map(item => item.error)).toEqual(Array(5).fill('npm: command not found'));
 });
@@ -291,7 +291,7 @@ it('withdraws identical search queries across checkpoints even when tail results
 
 it('does not treat fresh saved-output pointers as new inspection evidence', () => {
   const evidence = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 });
-  for (let index = 1; index <= 3; index++) evidence.observe('read', { path: 'source.txt' }, false, `same body\nFull output saved to .scratch/read-${index}.txt [artifact a-${index}]`);
+  for (let index = 1; index <= 3; index++) evidence.observe('read', { path: 'source.txt' }, false, `same body\nFull output saved to .tmp-scratchpad/read-${index}.txt [artifact a-${index}]`);
   expect(evidence.reason).toBe('ineffective_calls');
 });
 

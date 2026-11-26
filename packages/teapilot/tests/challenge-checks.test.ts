@@ -124,12 +124,12 @@ describe('git hygiene', () => {
 
   it('finds an oversized capture that was committed and then deleted', () => {
     const { dir, git } = repo();
-    mkdirSync(join(dir, '.scratch', 'outputs'), { recursive: true });
-    writeFileSync(join(dir, '.scratch', 'outputs', 'fetch-1.txt'), 'x'.repeat(600_000));
+    mkdirSync(join(dir, '.tmp-scratchpad', 'outputs'), { recursive: true });
+    writeFileSync(join(dir, '.tmp-scratchpad', 'outputs', 'fetch-1.txt'), 'x'.repeat(600_000));
     git('add', '-A');
     git('commit', '-qm', 'sweep');
     // Delete it afterwards: the blob is still reachable, which is the whole point.
-    rmSync(join(dir, '.scratch'), { recursive: true, force: true });
+    rmSync(join(dir, '.tmp-scratchpad'), { recursive: true, force: true });
     git('add', '-A');
     git('commit', '-qm', 'clean up');
     const { dir: evidence } = withGit('ws');
@@ -141,8 +141,8 @@ describe('git hygiene', () => {
 
   it('says a transcript or captured output is disposable, and a handoff is not', () => {
     const { dir, git } = repo();
-    mkdirSync(join(dir, '.scratch', 'sessions'), { recursive: true });
-    writeFileSync(join(dir, '.scratch', 'sessions', 'abc.jsonl'), 'transcript');
+    mkdirSync(join(dir, '.tmp-scratchpad', 'sessions'), { recursive: true });
+    writeFileSync(join(dir, '.tmp-scratchpad', 'sessions', 'abc.jsonl'), 'transcript');
     git('add', '-A');
     git('commit', '-qm', 'transcript');
     const { dir: evidence } = withGit('ws');

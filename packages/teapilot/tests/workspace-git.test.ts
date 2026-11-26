@@ -19,11 +19,11 @@ it('ignores host captures for parent and juniors while retaining useful scratch 
   const status = { available: true, tools: [{ kind: 'git' }] } as SandboxStatus;
   expect(await ensureRepository(folder, sandbox, status)).toBe(true);
   const captured = [
-    '.scratch/sessions/run.jsonl', '.scratch/outputs/read-1.txt', '.scratch/logs/bash-1.txt',
-    '.scratch/juniors/alfa/sessions/run.jsonl', '.scratch/juniors/alfa/outputs/read-1.txt',
-    '.scratch/juniors/alfa/logs/bash-1.txt'
+    '.tmp-scratchpad/sessions/run.jsonl', '.tmp-scratchpad/outputs/read-1.txt', '.tmp-scratchpad/logs/bash-1.txt',
+    '.tmp-scratchpad/juniors/alfa/sessions/run.jsonl', '.tmp-scratchpad/juniors/alfa/outputs/read-1.txt',
+    '.tmp-scratchpad/juniors/alfa/logs/bash-1.txt'
   ];
-  const useful = ['.scratch/handoff.md', '.scratch/validate.py', '.scratch/juniors/alfa/notes.md', 'catalog.json'];
+  const useful = ['.tmp-scratchpad/handoff.md', '.tmp-scratchpad/validate.py', '.tmp-scratchpad/juniors/alfa/notes.md', 'catalog.json'];
   for (const name of [...captured, ...useful]) {
     await mkdir(join(folder, name, '..'), { recursive: true });
     await writeFile(join(folder, name), 'test');

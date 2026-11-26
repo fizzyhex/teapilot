@@ -25,8 +25,8 @@ it('serves a workspace page behind an expiring link, sandboxed, with storage tha
   await mkdir(join(folder, 'game/assets'), { recursive: true });
   await writeFile(join(folder, 'game/index.html'), '<!DOCTYPE html><title>g</title><script src="assets/main.js"></script>');
   await writeFile(join(folder, 'game/assets/main.js'), 'localStorage.setItem("best", 3)');
-  await mkdir(join(folder, '.scratch/logs'), { recursive: true });
-  await writeFile(join(folder, '.scratch/logs/bash-1.log'), 'secret output');
+  await mkdir(join(folder, '.tmp-scratchpad/logs'), { recursive: true });
+  await writeFile(join(folder, '.tmp-scratchpad/logs/bash-1.log'), 'secret output');
   await writeFile(join(folder, '.env'), 'TOKEN=1');
 
   expect(sites.link(origin, 'c', 'missing.html')).toBeUndefined();
@@ -50,7 +50,7 @@ it('serves a workspace page behind an expiring link, sandboxed, with storage tha
   expect([folderPage.status, folderPage.headers.get('location')]).toEqual([302, `${new URL(base).pathname}/game/`]);
   expect((await fetch(`${base}/game/`)).status).toBe(200);
 
-  for (const hidden of ['.scratch/logs/bash-1.log', '.env', 'nope.js']) expect((await fetch(`${base}/${hidden}`)).status).toBe(404);
+  for (const hidden of ['.tmp-scratchpad/logs/bash-1.log', '.env', 'nope.js']) expect((await fetch(`${base}/${hidden}`)).status).toBe(404);
   expect((await fetch(`${base}/game/index.html`, { method: 'POST' })).status).toBe(405);
   expect((await fetch(`${origin}/site/${'x'.repeat(32)}/game/index.html`)).status).toBe(404);
 });
@@ -68,8 +68,8 @@ it('opens the page a message shows, until the page is gone', async () => {
 
 it('keeps internal files out of what links serve', () => {
   expect(servedName('index.html')).toBe(true);
-  expect(servedName('.scratch/user-attachments/photo.png')).toBe(true);
-  expect(servedName('.scratch/logs/bash-1.log')).toBe(false);
+  expect(servedName('.tmp-scratchpad/user-attachments/photo.png')).toBe(true);
+  expect(servedName('.tmp-scratchpad/logs/bash-1.log')).toBe(false);
   expect(servedName('.git/config')).toBe(false);
   expect(servedName('node_modules/x/index.js')).toBe(false);
 });

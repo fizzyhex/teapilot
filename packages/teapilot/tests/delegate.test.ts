@@ -28,7 +28,7 @@ async function setup(handler: Parameters<typeof mockServer>[0]) {
   const telemetry = new Telemetry(f.config.stateDir, 'delegate-test');
   await telemetry.event('start', {});
   const budget = new SpendGovernor(join(f.config.stateDir, 'spend.jsonl'), 'delegate-test', f.config.policy.budget);
-  return { ...f, budget, telemetry, scratch: join(f.cwd, '.scratch') };
+  return { ...f, budget, telemetry, scratch: join(f.cwd, '.tmp-scratchpad') };
 }
 const junior = (body: any) => names(body).includes('report');
 const names = (body: any): string[] => (body.tools ?? []).map((tool: any) => tool.function.name);

@@ -199,7 +199,7 @@ export class Workflow {
       const head = headSha.slice(0, 7);
       const commits = this.base ? (await git(root, 'log', '--oneline', '-n', '8', `${this.base}..HEAD`)).split('\n').filter(Boolean) : [];
       // The scratchpad is teapilot's own working space, not the project's.
-      const dirty = status.split('\n').filter(Boolean).map(line => line.trim()).filter(line => !/^\S+\s+"?\.scratch\//.test(line));
+      const dirty = status.split('\n').filter(Boolean).map(line => line.trim()).filter(line => !/^\S+\s+"?\.tmp-scratchpad\//.test(line));
       return { root, branch, head, headSha, ...(this.base ? { base: this.base.slice(0, 7) } : {}), commits, dirty: dirty.slice(0, 8), dirtyCount: dirty.length };
     } catch { return undefined; }
   }

@@ -26,7 +26,7 @@ async function setup(handler: Handler) {
   // A small window of 8: due with 3 calls left, so the orchestrator reads five times before it is asked to hand off.
   Object.assign(f.config.policy.limits, { maxToolCalls: 20, instructorToolCalls: 8 });
   for (let index = 0; index < 12; index++) await writeFile(join(f.cwd, `input-${index}.txt`), `part ${index}`);
-  return { ...f, scratch: join(f.cwd, '.scratch') };
+  return { ...f, scratch: join(f.cwd, '.tmp-scratchpad') };
 }
 
 /** Each read is of a different file, so none of them looks like a loop. */
@@ -117,7 +117,7 @@ describe('workflow state', () => {
     await flow.useRoot(root);
     await writeFile(join(root, 'b.txt'), 'b'); git('add', '-A'); git('commit', '-qm', 'add level data');
     await writeFile(join(root, 'c.txt'), 'c');
-    await mkdir(join(root, '.scratch'), { recursive: true }); await writeFile(join(root, '.scratch', 'notes.md'), 'mine');
+    await mkdir(join(root, '.tmp-scratchpad'), { recursive: true }); await writeFile(join(root, '.tmp-scratchpad', 'notes.md'), 'mine');
     const record = await flow.checkpoint({ reason: 'tool_calls', forced: false, attempts: 1, handoff: { status: 'level data done', next: 'controls' } });
     expect(record.host.git).toMatchObject({ branch: 'main', dirty: ['?? c.txt'], dirtyCount: 1 });
     expect(record.host.git!.commits).toHaveLength(1);

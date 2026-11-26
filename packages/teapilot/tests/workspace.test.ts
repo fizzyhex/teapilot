@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -85,15 +85,29 @@ it('keeps incoming files in the scratchpad without replacing workspace files or 
   const incoming = (text: string) => ({ name: 'notes.txt', size: text.length, type: 'text/plain', data: async () => Buffer.from(text) });
   const first = await receiveFiles(store, 'dm:1', [incoming('first')], 'op', 5000);
   const second = await receiveFiles(store, 'dm:1', [incoming('second')], 'user', 5000);
-  expect(first).toContain('Attached file .scratch/user-attachments/notes.txt');
-  expect(second).toContain('Attached file .scratch/user-attachments/notes-1.txt');
+  expect(first).toContain('Attached file .tmp-scratchpad/user-attachments/notes.txt');
+  expect(second).toContain('Attached file .tmp-scratchpad/user-attachments/notes-1.txt');
   expect(store.read('dm:1', 'notes.txt')?.data.toString()).toBe('workspace original');
-  expect(store.read('dm:1', '.scratch/user-attachments/notes.txt')?.data.toString()).toBe('first');
-  expect(store.read('dm:1', '.scratch/user-attachments/notes-1.txt')?.data.toString()).toBe('second');
+  expect(store.read('dm:1', '.tmp-scratchpad/user-attachments/notes.txt')?.data.toString()).toBe('first');
+  expect(store.read('dm:1', '.tmp-scratchpad/user-attachments/notes-1.txt')?.data.toString()).toBe('second');
   await store.reconcile('dm:1');
   const restarted = WorkspaceStore.at(state);
-  expect(restarted.get('dm:1', '.scratch/user-attachments/notes-1.txt')).toMatchObject({ from: 'user', type: 'text/plain', size: 6 });
+  expect(restarted.get('dm:1', '.tmp-scratchpad/user-attachments/notes-1.txt')).toMatchObject({ from: 'user', type: 'text/plain', size: 6 });
   expect(restarted.tree('dm:1')).toContain('user-attachments/');
+});
+
+it('moves an old .scratch folder and its indexed attachments to .tmp-scratchpad', async () => {
+  const state = await directory('teapilot-workspace-');
+  const store = WorkspaceStore.at(state);
+  await receiveFiles(store, 'dm:1', [{ name: 'notes.txt', size: 5, type: 'text/plain', data: async () => Buffer.from('first') }], 'op', 5000);
+  const scratch = store.scratch('dm:1'), folder = join(scratch, '..');
+  const index = join(state, 'workspace-index', `${createHash('sha256').update('dm:1').digest('hex').slice(0, 24)}.json`);
+  await writeFile(index, (await readFile(index, 'utf8')).split('.tmp-scratchpad/').join('.scratch/'));
+  await rename(scratch, join(folder, '.scratch'));
+  const restarted = WorkspaceStore.at(state);
+  expect(restarted.scratch('dm:1')).toBe(scratch);
+  expect(existsSync(join(folder, '.scratch'))).toBe(false);
+  expect(restarted.read('dm:1', '.tmp-scratchpad/user-attachments/notes.txt')?.data.toString()).toBe('first');
 });
 
 it('avoids sanitized, case-insensitive and unindexed attachment name clashes, including folders', async () => {
@@ -105,8 +119,8 @@ it('avoids sanitized, case-insensitive and unindexed attachment name clashes, in
   await mkdir(join(attachments, 'notes_file-1.txt'));
   const saved = await store.saveAttachment('dm:1', '../notes file.txt', Buffer.from('new'), 'op');
   const next = await store.saveAttachment('dm:1', 'notes?file.txt', Buffer.from('next'), 'op');
-  expect(saved.name).toBe('.scratch/user-attachments/notes_file-2.txt');
-  expect(next.name).toBe('.scratch/user-attachments/notes_file-3.txt');
+  expect(saved.name).toBe('.tmp-scratchpad/user-attachments/notes_file-2.txt');
+  expect(next.name).toBe('.tmp-scratchpad/user-attachments/notes_file-3.txt');
   expect(await readFile(join(attachments, 'NOTES_file.txt'), 'utf8')).toBe('unindexed');
   expect(store.safePath('dm:1', saved.name)).toBe(join(attachments, 'notes_file-2.txt'));
 });
@@ -114,12 +128,12 @@ it('avoids sanitized, case-insensitive and unindexed attachment name clashes, in
 it('keeps concurrent attachments under distinct names, including files without extensions', async () => {
   const store = WorkspaceStore.at(await directory('teapilot-workspace-'));
   const saved = await Promise.all(['first', 'second', 'third'].map(text => store.saveAttachment('dm:1', 'notes', Buffer.from(text), 'op')));
-  expect(saved.map(file => file.name)).toEqual(['.scratch/user-attachments/notes', '.scratch/user-attachments/notes-1', '.scratch/user-attachments/notes-2']);
+  expect(saved.map(file => file.name)).toEqual(['.tmp-scratchpad/user-attachments/notes', '.tmp-scratchpad/user-attachments/notes-1', '.tmp-scratchpad/user-attachments/notes-2']);
   expect(saved.map(file => store.read('dm:1', file.name)?.data.toString())).toEqual(['first', 'second', 'third']);
   expect(store.list('dm:1')).toHaveLength(3);
 });
 
-it.each(['.scratch', '.scratch/user-attachments'])('refuses an attachment folder linked outside the workspace at %s', async path => {
+it.each(['.tmp-scratchpad', '.tmp-scratchpad/user-attachments'])('refuses an attachment folder linked outside the workspace at %s', async path => {
   const store = WorkspaceStore.at(await directory('teapilot-workspace-'));
   const outside = await directory('teapilot-outside-');
   await writeFile(join(outside, 'notes.txt'), 'host original');
@@ -311,7 +325,7 @@ it('gives every tool the workspace as its root, so an edited script is the one t
     { tool: { name: 'bash', arguments: { command: 'python3 scene.py' } } },
     { tool: { name: 'edit', arguments: { path: 'scene.py', edits: [{ oldText: 'print("old")', newText: 'print("new")' }] } } },
     { tool: { name: 'bash', arguments: { command: 'python3 scene.py' } } },
-    { tool: { name: 'write', arguments: { path: '.scratch/notes.md', content: 'the scene works' } } },
+    { tool: { name: 'write', arguments: { path: '.tmp-scratchpad/notes.md', content: 'the scene works' } } },
     { tool: { name: 'write', arguments: { path: 'credits.txt', content: 'made by teapilot' } } },
     { tool: { name: 'ls', arguments: {} } },
     { tool: { name: 'file_send', arguments: { files: ['credits.txt'] } } },
@@ -319,7 +333,7 @@ it('gives every tool the workspace as its root, so an edited script is the one t
   ];
   const sandbox = fakeSandbox(async folder => `ran ${(await readFile(join(folder, 'scene.py'), 'utf8')).trim()}`);
   const f = await agentSetup((body, _req, res) => { bodies.push(body); completion(res, steps[bodies.length - 1]!); }, sandbox);
-  // As in Discord: the workspace is under teapilot's state folder, and the scratchpad is its .scratch folder.
+  // As in Discord: the workspace is under teapilot's state folder, and the scratchpad is its .tmp-scratchpad folder.
   const store = WorkspaceStore.at(f.config.stateDir);
   const workspace = { ...f.workspace, store };
   const shown: unknown[] = [];
@@ -330,7 +344,7 @@ it('gives every tool the workspace as its root, so an edited script is the one t
   expect(JSON.stringify(bodies[4].messages)).toContain('ran print(\\"new\\")');
   expect(await readFile(join(store.scratch('dm:1'), 'notes.md'), 'utf8')).toBe('the scene works');
   // Workspace and scratchpad files can be browsed and sent.
-  expect(store.list('dm:1').map(file => file.name)).toEqual(expect.arrayContaining(['scene.py', 'credits.txt', '.scratch/notes.md']));
+  expect(store.list('dm:1').map(file => file.name)).toEqual(expect.arrayContaining(['scene.py', 'credits.txt', '.tmp-scratchpad/notes.md']));
   expect(f.sent.map(entry => entry.files.map(file => file.name))).toEqual([['credits.txt']]);
   expect(JSON.stringify(bodies[7].messages.at(-1))).toContain('scene.py');
   // Nothing asked anyone, and changed files read as workspace names (scratchpad writes are shown without one).
@@ -422,13 +436,13 @@ it('makes a workspace a git repository once, committing as the orchestrator or a
   expect(await readFile(join(folder, 'README.md'), 'utf8')).toBe('mine');
   expect(await readFile(join(folder, 'AGENTS.md'), 'utf8')).toBe(await readFile(new URL('../src/workspace/template/AGENTS.txt', import.meta.url), 'utf8'));
   const rules = (await readFile(join(folder, '.gitignore'), 'utf8')).split('\n');
-  expect(rules).toContain('/.scratch/sessions/');
-  expect(rules).toContain('/.scratch/juniors/*/sessions/');
-  expect(rules).not.toContain('.scratch/');
+  expect(rules).toContain('/.tmp-scratchpad/sessions/');
+  expect(rules).toContain('/.tmp-scratchpad/juniors/*/sessions/');
+  expect(rules).not.toContain('.tmp-scratchpad/');
   const matcher = ignore().add(rules);
-  for (const name of ['.scratch/sessions/main.jsonl', '.scratch/juniors/junior-alfa/sessions/turn.jsonl']) expect(matcher.ignores(name)).toBe(true);
-  for (const name of ['.scratch/utilities/tool.py', '.scratch/plans/plan.md', '.scratch/juniors/junior-alfa/notes.md']) expect(matcher.ignores(name)).toBe(false);
-  await writeFile(join(folder, '.gitignore'), '.scratch/\ncustom/\n');
+  for (const name of ['.tmp-scratchpad/sessions/main.jsonl', '.tmp-scratchpad/juniors/junior-alfa/sessions/turn.jsonl']) expect(matcher.ignores(name)).toBe(true);
+  for (const name of ['.tmp-scratchpad/utilities/tool.py', '.tmp-scratchpad/plans/plan.md', '.tmp-scratchpad/juniors/junior-alfa/notes.md']) expect(matcher.ignores(name)).toBe(false);
+  await writeFile(join(folder, '.gitignore'), '.tmp-scratchpad/\ncustom/\n');
   expect(setup.systemPrompt).toContain('git repo, committing as teapilot-orchestrator');
   expect(setup.systemPrompt).toContain('read and follow AGENTS.md');
   expect(setup.systemPrompt).not.toMatch(/not after every task|commit regularly|untidy|read git log/);
@@ -437,7 +451,7 @@ it('makes a workspace a git repository once, committing as the orchestrator or a
   await junior.shell!.execute('two', { command: 'git log' });
   expect(runs.slice(1)).toEqual([{ command: 'git commit -am x', author: 'teapilot-orchestrator' }, { command: 'git log', author: 'tea-junior-alfa' }]);
   expect(junior.systemPrompt).toContain('committing as tea-junior-alfa');
-  expect(await readFile(join(folder, '.gitignore'), 'utf8')).toBe('.scratch/\ncustom/\n');
+  expect(await readFile(join(folder, '.gitignore'), 'utf8')).toBe('.tmp-scratchpad/\ncustom/\n');
 });
 
 it.each([false, true])('seeds concise workspace docs without resetting them (existing repository: %s)', async existing => {
@@ -676,10 +690,10 @@ it('copies @mentioned files into a terminal session\'s workspace and saves sent 
   const approvals: Approval[] = [];
   const session = new TerminalWorkspace(store, fakeSandbox(), async approval => { approvals.push(approval); return false; });
   const prompt = await session.attach('turn @tree.png and read @notes.txt, but not @missing.png or @../escape.txt', cwd, 5000);
-  expect(prompt).toContain('[Attached file .scratch/user-attachments/tree.png (PNG image 40×20');
+  expect(prompt).toContain('[Attached file .tmp-scratchpad/user-attachments/tree.png (PNG image 40×20');
   expect(prompt).toContain('buy tea');
   const context = session.context(cwd);
-  expect(context.store.list(context.conversation).map(file => file.name)).toEqual(['.scratch/user-attachments/tree.png', '.scratch/user-attachments/notes.txt']);
+  expect(context.store.list(context.conversation).map(file => file.name)).toEqual(['.tmp-scratchpad/user-attachments/tree.png', '.tmp-scratchpad/user-attachments/notes.txt']);
 
   const told = await context.send!('', [{ name: 'tree.png', data: Buffer.from('turned') }, { name: 'new.txt', data: Buffer.from('new') }]);
   expect(approvals).toEqual([expect.objectContaining({ kind: 'overwrite' })]);
@@ -701,9 +715,9 @@ it('keeps distinct @mentioned files with the same basename and deduplicates repe
   const session = new TerminalWorkspace(store, fakeSandbox(), async () => false);
   await session.attach('@notes.txt @other/notes.txt @notes.txt', cwd, 5000);
   const { conversation } = session.context(cwd);
-  expect(store.list(conversation).map(file => file.name)).toEqual(['.scratch/user-attachments/notes.txt', '.scratch/user-attachments/notes-1.txt']);
-  expect(store.read(conversation, '.scratch/user-attachments/notes.txt')?.data.toString()).toBe('first');
-  expect(store.read(conversation, '.scratch/user-attachments/notes-1.txt')?.data.toString()).toBe('second');
+  expect(store.list(conversation).map(file => file.name)).toEqual(['.tmp-scratchpad/user-attachments/notes.txt', '.tmp-scratchpad/user-attachments/notes-1.txt']);
+  expect(store.read(conversation, '.tmp-scratchpad/user-attachments/notes.txt')?.data.toString()).toBe('first');
+  expect(store.read(conversation, '.tmp-scratchpad/user-attachments/notes-1.txt')?.data.toString()).toBe('second');
   await session.close();
 });
 

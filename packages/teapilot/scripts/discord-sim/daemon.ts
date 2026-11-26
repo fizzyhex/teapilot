@@ -152,7 +152,7 @@ function scratch(last: number): string {
   const lines: string[] = [];
   const workspaces = join(spec.state, 'workspaces');
   for (const id of existsSync(workspaces) ? readdirSync(workspaces) : []) {
-    const folder = join(workspaces, id, '.scratch');
+    const folder = join(workspaces, id, '.tmp-scratchpad');
     const files: string[] = [];
     const visit = (directory: string) => {
       for (const entry of existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : []) {

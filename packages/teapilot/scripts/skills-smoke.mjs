@@ -35,7 +35,7 @@ const results = [];
 if (values.keep) console.log(`smoke evidence: ${scratch}`);
 try {
   for (let iteration = 1; iteration <= repeat; iteration++) for (const scenario of cases) {
-    const name = `${scenario.name}-${iteration}`, cwd = join(scratch, name), stateDir = join(cwd, 'state'), pad = join(cwd, '.scratch');
+    const name = `${scenario.name}-${iteration}`, cwd = join(scratch, name), stateDir = join(cwd, 'state'), pad = join(cwd, '.tmp-scratchpad');
     await mkdir(cwd); await writeFile(join(cwd, 'greeting.txt'), 'helo\n');
     const config = structuredClone(profile);
     config.stateDir = stateDir;

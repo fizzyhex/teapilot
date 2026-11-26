@@ -23,7 +23,7 @@ const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function setup() {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   return { ...f, scratch };
 }
@@ -166,8 +166,8 @@ it('lets the agent work in its scratchpad without repository access, and never c
   expect(approvals).toEqual([]);
   await expect(write.execute('w', { path: 'project.txt', content: 'x' })).rejects.toThrow('Missing repository.write permission');
   // Only this session's scratchpad: not the state around it, nor another session's.
-  await mkdir(join(config.stateDir, 'workspaces', 'other', '.scratch'), { recursive: true });
-  for (const path of [join(scratch, '..', 'people.png'), join(config.stateDir, 'workspaces', 'other', '.scratch', 'x'), join(config.stateDir, 'spend.jsonl'), join(scratch, '..', '..', 'session2', '.scratch', 'x')]) {
+  await mkdir(join(config.stateDir, 'workspaces', 'other', '.tmp-scratchpad'), { recursive: true });
+  for (const path of [join(scratch, '..', 'people.png'), join(config.stateDir, 'workspaces', 'other', '.tmp-scratchpad', 'x'), join(config.stateDir, 'spend.jsonl'), join(scratch, '..', '..', 'session2', '.tmp-scratchpad', 'x')]) {
     await expect(policy.path(path, true)).rejects.toThrow();
   }
 });
@@ -176,7 +176,7 @@ it('refuses a scratchpad a command replaced with a link, for the host\'s saves a
   const { config, cwd } = await setup();
   const outside = join(cwd, 'outside');
   await mkdir(outside);
-  const planted = join(config.stateDir, 'workspaces', 'planted', '.scratch');
+  const planted = join(config.stateDir, 'workspaces', 'planted', '.tmp-scratchpad');
   await mkdir(join(config.stateDir, 'workspaces', 'planted'), { recursive: true });
   await symlink(outside, planted, process.platform === 'win32' ? 'junction' : 'dir');
   await expect(new Scratch(planted).save('logs', 'bash', 'x')).rejects.toThrow(/link/);
@@ -198,10 +198,10 @@ it('searches the scratchpad from a repository session, naming files so read can 
   const named = (name: string) => own.find(tool => tool.name === name)!;
   expect(own.map(tool => tool.name)).toEqual(['read', 'write', 'edit', 'ls', 'find', 'grep']);
   expect(textOf(await named('find').execute('l', { pattern: '*' }))).toBe('logs\nlogs/bash-1.log');
-  // `.scratch/` is what sandboxed commands call it, and it means the same folder to every file tool.
-  expect(textOf(await named('grep').execute('s', { path: '.scratch/logs', pattern: 'MARKER-7f2a' }))).toContain('bash-1.log:5001:');
-  expect(textOf(await named('read').execute('r', { path: '.scratch/logs/bash-1.log', offset: 5001, limit: 1 }))).toContain('MARKER-7f2a');
-  expect(policy.inScratch('.scratch/logs/bash-1.log')).toBe(true);
+  // `.tmp-scratchpad/` is what sandboxed commands call it, and it means the same folder to every file tool.
+  expect(textOf(await named('grep').execute('s', { path: '.tmp-scratchpad/logs', pattern: 'MARKER-7f2a' }))).toContain('bash-1.log:5001:');
+  expect(textOf(await named('read').execute('r', { path: '.tmp-scratchpad/logs/bash-1.log', offset: 5001, limit: 1 }))).toContain('MARKER-7f2a');
+  expect(policy.inScratch('.tmp-scratchpad/logs/bash-1.log')).toBe(true);
   expect(textOf(await named('grep').execute('s', { pattern: 'no-such-text' }))).toBe('No matches found');
 });
 
@@ -231,14 +231,14 @@ it('runs workspace commands with pi\'s shell in the sandbox, leaving the whole o
   expect(await readFile(kept.saved!.path, 'utf8')).toBe(out);
   // Reconciliation makes saved scratch output available in workspace views.
   await store.reconcile('dm:1');
-  expect(store.list('dm:1').map(file => file.name)).toEqual(expect.arrayContaining(['made.txt', '.scratch/logs/bash-1.log']));
+  expect(store.list('dm:1').map(file => file.name)).toEqual(expect.arrayContaining(['made.txt', '.tmp-scratchpad/logs/bash-1.log']));
   cancelled = true;
   await expect(shell!.execute('r', { command: 'make' })).rejects.toThrow(/Command aborted[\s\S]*Changed: made\.txt/);
 });
 
 it('keeps where the full output went when an earlier turn is cut down', () => {
   const model = { provider: 'mock', id: 'mock-model' };
-  const saved = 'Full output saved to /state/.scratch/logs/bash-1.log (10000 lines); read or search it for anything not shown here.';
+  const saved = 'Full output saved to /state/.tmp-scratchpad/logs/bash-1.log (10000 lines); read or search it for anything not shown here.';
   const steps: Message[] = [
     { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: { command: 'make' } }], api: 'openai-completions', provider: 'mock', model: 'mock-model', timestamp: 0, usage: emptyUsage(), stopReason: 'toolUse' },
     { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: `${'noise '.repeat(500)}\n${saved}` }], isError: false, timestamp: 0 },

@@ -67,7 +67,7 @@ it('reserves known sibling delegations before the first junior can spend their c
     else completion(res, { text: 'Both juniors reported.' });
   });
   for (let index = 0; index < 6; index++) await writeFile(join(f.cwd, `source-${index}.txt`), `source evidence ${index}`);
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   f.config.policy.limits.maxToolCalls = 20;
   const result = await runAttempt({ ...f, tier: 'normal', workload: 'coder', web: false, approve: async () => true, prompt: 'Delegate two independent reads.', scratch });
@@ -87,7 +87,7 @@ it('pauses only the instructor attempt while a post-junior continuation approval
     else if (++parentCalls === 1) completion(res, { tool: { name: 'delegate_task', arguments: { label: 'Read source', prompt: 'Read and report.', agent_type: 'research', artifacts: [] } } });
     else completion(res, { text: 'Continued after approval.' });
   });
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   f.config.policy.limits.attemptTimeoutMs = 1000;
   f.config.policy.limits.maxJuniorTurns = 3;
@@ -133,7 +133,7 @@ it('cancellation during a ready renewal gate admits no tool and creates no recei
     completion(res, { tool: { name: 'read', arguments: { path: 'source.txt' } } });
   });
   await writeFile(join(f.cwd, 'source.txt'), 'source');
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'cancel-after-gate', 'read source', scratch);
   task.startRequest('cancel-request', { calls: 10, modelCalls: 50, timeoutMs: 10_000, instructorCalls: 1, juniorCalls: 20, maxContinuationBatches: 2 });
@@ -162,7 +162,7 @@ it('denies queued tools without charges and allows exactly one final synthesis t
   });
   await writeFile(join(f.cwd, 'first.txt'), 'first evidence');
   await writeFile(join(f.cwd, 'second.txt'), 'second evidence');
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'denied-queued-tools', 'synthesize source', scratch);
   task.startRequest('denied-request', { calls: 10, modelCalls: 40, timeoutMs: 20_000, instructorCalls: 1, juniorCalls: 20, maxContinuationBatches: 2 });

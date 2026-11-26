@@ -25,7 +25,7 @@ const footer = (path: string) => `\n\nFull historical transcript:\n${path}\n\nIf
 
 async function setup() {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'session', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   return { ...f, scratch };
 }
@@ -46,10 +46,10 @@ it('cuts only where a turn may start again, never between a call and its result,
 });
 
 it("sends pi's own summary message, followed by where the whole transcript is", () => {
-  const message = summaryMessage({ summary: '## Goal\nShip it', tokensBefore: 900 }, '/s/.scratch/sessions/0a1b2c3d.jsonl');
+  const message = summaryMessage({ summary: '## Goal\nShip it', tokensBefore: 900 }, '/s/.tmp-scratchpad/sessions/0a1b2c3d.jsonl');
   const [pi] = convertToLlm([{ role: 'compactionSummary', summary: '## Goal\nShip it', tokensBefore: 900, timestamp: 0 } as never]);
   const text = (m: Message) => (m.content as Array<{ text: string }>).map(part => part.text).join('');
-  expect(text(message)).toBe(text(pi!) + footer('/s/.scratch/sessions/0a1b2c3d.jsonl'));
+  expect(text(message)).toBe(text(pi!) + footer('/s/.tmp-scratchpad/sessions/0a1b2c3d.jsonl'));
   expect(text(message)).toContain('<summary>\n## Goal\nShip it\n</summary>');
   expect(text(summaryMessage({ summary: 'x', tokensBefore: 1 }))).toBe(text(pi!).replace('## Goal\nShip it', 'x'));
 });

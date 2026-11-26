@@ -57,7 +57,7 @@ it('parses YAML metadata, skips malformed and non-model-invocable skills, and ad
 });
 
 it('bounds instruction loading, saves the complete source once, and supports targeted retrieval', async () => {
-  const f = await setup(), scratch = new Scratch(join(f.cwd, '.scratch'));
+  const f = await setup(), scratch = new Scratch(join(f.cwd, '.tmp-scratchpad'));
   const skills = skillTools(f.catalog, scratch), tool = skills.tools[0]!;
   const result = await tool.execute('a', { id: 'example' });
   expect(textOf(result).length).toBeLessThanOrEqual(scratchLimits.retrievalChars);
@@ -133,7 +133,7 @@ it('refuses traversal, unknown IDs, invalid ranges, binary data and linked files
 });
 
 it('reuses indexed artifacts after task reload and respects junior artifact authorization', async () => {
-  const f = await setup(), folder = join(f.cwd, '.scratch');
+  const f = await setup(), folder = join(f.cwd, '.tmp-scratchpad');
   let task = TaskStore.open(f.config.stateDir, 'skill-reload', 'inspect', folder);
   task.startRequest('r', { calls: 50, modelCalls: 50, timeoutMs: 60000 });
   let receipt = task.begin(instructor, 'skill', { id: 'example' })!;
@@ -163,7 +163,7 @@ it('reuses indexed artifacts after task reload and respects junior artifact auth
 });
 
 it('does not reuse a changed artifact and degrades gracefully when storage fails', async () => {
-  const f = await setup(), folder = join(f.cwd, '.scratch');
+  const f = await setup(), folder = join(f.cwd, '.tmp-scratchpad');
   const task = TaskStore.open(f.config.stateDir, 'skill-tamper', 'inspect', folder);
   task.startRequest('r', { calls: 20, modelCalls: 20, timeoutMs: 60000 });
   let receipt = task.begin(instructor, 'skill', {})!;
@@ -214,7 +214,7 @@ it('loads and retrieves skills within an 8k model context without requiring arti
 });
 
 it('keeps skill handles through actual compaction, retrieves the omitted body, and emits selection telemetry', async () => {
-  const f = await setup(), bodies: any[] = [], folder = join(f.cwd, '.scratch');
+  const f = await setup(), bodies: any[] = [], folder = join(f.cwd, '.tmp-scratchpad');
   let turn = 0, compacted = false, retrieved = false;
   const server = await mockServer((body, _request, response) => {
     bodies.push(body);

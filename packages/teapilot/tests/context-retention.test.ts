@@ -16,7 +16,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 async function runWithContext(contextTokens: number, toolCalls = 2, readOnly = false) {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'context', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'context', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'context-retention-window', 'inspect latest evidence', scratch);
   task.startRequest(`context-${contextTokens}`, { calls: 20, modelCalls: 20, timeoutMs: 60_000 });
@@ -104,7 +104,7 @@ it('fits non-ASCII results by estimated tokens, retaining archive handles, error
 
 it('persists source freshness, changed files, and unresolved checks across a task reload', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'task', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'task', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'context-retention-state', 'objective', scratch);
   task.startRequest('state-request', { calls: 20, modelCalls: 20, timeoutMs: 60_000 });
@@ -134,7 +134,7 @@ it('persists source freshness, changed files, and unresolved checks across a tas
 
 it('records executed read/edit/check deltas during a real attempt and restores them on restart', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'runtime-task', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'runtime-task', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const source = join(f.cwd, 'source.ts');
   await writeFile(source, 'const state = "before";\n');
@@ -173,7 +173,7 @@ it('records executed read/edit/check deltas during a real attempt and restores t
 
 it('clears a restarted durable failure after the matching long check passes', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'restarted-check', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'restarted-check', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   f.config.policy.permissions = ['inference', 'repository.read', 'repository.shell'];
   const command = `echo test ${'arg '.repeat(80)}`;
@@ -219,7 +219,7 @@ it('retains caller-only unresolved checks when reconciling the task ledger', asy
 
 it('keeps a failed check locally when task persistence fails and a different check passes', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'failed-check-write', '.scratch');
+  const scratch = join(f.config.stateDir, 'failed-check-write', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   f.config.policy.permissions = ['inference', 'repository.read', 'repository.shell'];
   const task = TaskStore.open(f.config.stateDir, 'failed-check-write', 'run checks', scratch);
@@ -249,7 +249,7 @@ it('keeps a failed check locally when task persistence fails and a different che
 
 it('keeps successful tool output and reports artifact-index storage failures', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.config.stateDir, 'workspaces', 'storage-failure', '.scratch');
+  const scratch = join(f.config.stateDir, 'workspaces', 'storage-failure', '.tmp-scratchpad');
   await mkdir(scratch, { recursive: true });
   const task = TaskStore.open(f.config.stateDir, 'storage-failure', 'read diagnostic', scratch);
   task.startRequest('storage-failure', { calls: 10, modelCalls: 10, timeoutMs: 60_000 });

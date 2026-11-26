@@ -18,7 +18,7 @@ export function gitEnvironment(author: string): Record<string, string> {
 }
 
 /** teapilot's internal captures are disposable; scratch utilities and plans can still be tracked. */
-const ignored = ['/.scratch/sessions/', '/.scratch/outputs/', '/.scratch/logs/', '/.scratch/juniors/*/sessions/', '/.scratch/juniors/*/outputs/', '/.scratch/juniors/*/logs/', '.tmp/', '.packages/', '.cache/', '.appdata/', '.gitconfig', 'node_modules/', '__pycache__/'];
+const ignored = ['/.tmp-scratchpad/sessions/', '/.tmp-scratchpad/outputs/', '/.tmp-scratchpad/logs/', '/.tmp-scratchpad/juniors/*/sessions/', '/.tmp-scratchpad/juniors/*/outputs/', '/.tmp-scratchpad/juniors/*/logs/', '.tmp/', '.packages/', '.cache/', '.appdata/', '.gitconfig', 'node_modules/', '__pycache__/'];
 
 // Loaded once; edits to the shipped templates apply after a restart.
 const legacyReadme = readFileSync(new URL('./template/legacy-README.txt', import.meta.url), 'utf8');

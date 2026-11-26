@@ -213,7 +213,7 @@ it('gives juniors the same frozen catalog after upstream changes and persists so
     } else completion(response, { text: 'done' });
   }); cleanups.push(server.close);
   Object.assign(f.config.models.capable, { provider: 'ollama', baseUrl: server.url });
-  const scratch = join(f.cwd, '.scratch'), task = TaskStore.open(f.config.stateDir, 'frozen-catalog', 'inspect', scratch);
+  const scratch = join(f.cwd, '.tmp-scratchpad'), task = TaskStore.open(f.config.stateDir, 'frozen-catalog', 'inspect', scratch);
   task.startRequest('frozen', { calls: 50, modelCalls: 50, timeoutMs: 60000 });
   const result = await runAttempt({ config: f.config, skillCatalog: catalog, cwd: f.cwd, tier: 'normal', workload: 'coder', prompt: 'inspect', web: false, scratch, task,
     budget: new SpendGovernor(join(f.config.stateDir, 'spend.jsonl'), 'frozen', f.config.policy.budget), telemetry: new Telemetry(f.config.stateDir, 'frozen'), approve: async () => false });

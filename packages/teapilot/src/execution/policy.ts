@@ -51,12 +51,12 @@ export class ExecutionPolicy {
    */
   constructor(readonly root: string, private readonly config: Config, private readonly approve: Approve, private readonly beforeMutation?: BeforeMutation, readonly scratch?: string, readonly own = false) {}
   /**
-   * `path` made absolute. Sandboxed commands see the scratchpad as `.scratch/`, so that name means the scratchpad
+   * `path` made absolute. Sandboxed commands see the scratchpad as `.tmp-scratchpad/`, so that name means the scratchpad
    * here too, wherever the root is.
    */
   resolve(path: string): string {
     const [first, ...rest] = path.split(/[\\/]/);
-    if (this.scratch !== undefined && first === '.scratch' && basename(this.scratch) === '.scratch') return resolve(this.scratch, ...rest);
+    if (this.scratch !== undefined && first === '.tmp-scratchpad' && basename(this.scratch) === '.tmp-scratchpad') return resolve(this.scratch, ...rest);
     return resolve(this.root, path);
   }
   /** Whether `path` (relative to the root, or absolute) is in the scratchpad. */

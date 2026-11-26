@@ -30,7 +30,7 @@ it.each(['default', 'omitted', 'off', 'on'] as const)('gates the ledger without 
   });
   cleanups.push(server.close);
   Object.assign(f.config.models.capable, { provider: 'ollama', baseUrl: server.url });
-  const scratch = join(f.cwd, '.scratch');
+  const scratch = join(f.cwd, '.tmp-scratchpad');
   await mkdir(scratch);
   await writeFile(join(scratch, 'STATUS.md'), '## GOAL\nvalidate the handoff\n');
   const result = await runHost(f.config, {
@@ -53,7 +53,7 @@ it.each(['default', 'omitted', 'off', 'on'] as const)('gates the ledger without 
 it('leaves existing ledger state untouched when the feature is disabled', async () => {
   const f = await fixture(); cleanups.push(f.cleanup);
   f.config.routingMode = 'direct';
-  const scratch = join(f.cwd, '.scratch');
+  const scratch = join(f.cwd, '.tmp-scratchpad');
   await mkdir(scratch);
   const scope = JSON.stringify([f.cwd, 'session', 'explicit']);
   const task = TaskStore.open(f.config.stateDir, scope, 'old objective', scratch);

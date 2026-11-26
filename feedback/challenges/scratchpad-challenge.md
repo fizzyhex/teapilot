@@ -161,7 +161,7 @@ Use at least five pre-registered seeds for the primary matched comparison. Repor
 
 ## Running in this repository
 
-The scratchpad is an ordinary folder per session (`.scratch/` inside the conversation's workspace), which the agent uses with its usual file and search tools. An "artifact" or "reference" in this document is a saved file there, and the tool result names its path.
+The scratchpad is an ordinary folder per session (`.tmp-scratchpad/` inside the conversation's workspace), which the agent uses with its usual file and search tools. An "artifact" or "reference" in this document is a saved file there, and the tool result names its path.
 
 | Benchmark need | How |
 | --- | --- |

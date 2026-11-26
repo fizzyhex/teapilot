@@ -95,7 +95,7 @@ it('keeps a picture that arrived once, for the next request only', async () => {
   ], 'op', 10_000);
   expect(result).toContain('tree.png (PNG image 64×64');
   const images = f.store.takeImages('dm:1');
-  expect(images).toEqual(['.scratch/user-attachments/tree.png']);
+  expect(images).toEqual(['.tmp-scratchpad/user-attachments/tree.png']);
   expect(await workspaceImages(f.store, 'dm:1', images)).toHaveLength(1);
   expect(f.store.takeImages('dm:1')).toEqual([]);
   expect(f.store.takeImages('dm:2')).toEqual([]);

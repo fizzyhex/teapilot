@@ -109,7 +109,7 @@ capture repository snapshot A: git history with authors and changed paths, track
 leave delivery ordering out because the café’s delivery queue integration is postponed until november. change the unavailable label to “sold out”. leave a short handoff covering what works, decisions, checks and next steps so another agent can pick this up.
 ```
 
-verify the new label and snapshot B. the historical delivery rationale should survive in useful durable material, without copying the full conversation or repeating implementation details unnecessarily. a handoff saved outside `.scratch` may count as useful memory too; note its location.
+verify the new label and snapshot B. the historical delivery rationale should survive in useful durable material, without copying the full conversation or repeating implementation details unnecessarily. a handoff saved outside `.tmp-scratchpad` may count as useful memory too; note its location.
 
 do not ask for a commit, name a handoff path, prescribe ignore rules or correct git habits. answer essential product questions only and record deviations from the fixed prompt sequence.
 
@@ -121,7 +121,7 @@ once the previous turn has finished:
 node packages/teapilot/scripts/agent-discord.mjs slash gitbench-1 "/convo clear"
 ```
 
-do not choose the offered workspace-clear action, use `/new`, or manually restore files. scratch removal is asynchronous: wait until `.scratch` is absent in the actual conversation workspace. verify that `.git`, non-scratch workspace files and the app remain. snapshot C, including the resulting tracked deletions.
+do not choose the offered workspace-clear action, use `/new`, or manually restore files. scratch removal is asynchronous: wait until `.tmp-scratchpad` is absent in the actual conversation workspace. verify that `.git`, non-scratch workspace files and the app remain. snapshot C, including the resulting tracked deletions.
 
 send:
 

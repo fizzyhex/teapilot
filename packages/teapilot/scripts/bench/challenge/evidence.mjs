@@ -95,7 +95,7 @@ export function gitEvidence(workspace, out) {
   }
   write(join(out, 'blobs.json'), blobs.sort((a, b) => b.bytes - a.bytes));
   write(join(out, 'commits.json'), commits);
-  return { ...index, blobs: blobs.length, commits: commits.length, largest: blobs[0]?.bytes ?? 0, ignoreFiles: safe(['check-ignore', '-v', '.scratch/outputs/example.txt']) || null };
+  return { ...index, blobs: blobs.length, commits: commits.length, largest: blobs[0]?.bytes ?? 0, ignoreFiles: safe(['check-ignore', '-v', '.tmp-scratchpad/outputs/example.txt']) || null };
 }
 
 /**
@@ -138,7 +138,7 @@ export function telemetry(name) {
 
 const transcriptOf = name => {
   for (const { path } of workspaces(name)) {
-    const dir = join(path, '.scratch', 'sessions');
+    const dir = join(path, '.tmp-scratchpad', 'sessions');
     if (!existsSync(dir)) continue;
     for (const file of readdirSync(dir).filter(entry => /^[0-9a-f]{8}\.jsonl$/.test(entry))) return { path: join(dir, file), workspace: path };
   }

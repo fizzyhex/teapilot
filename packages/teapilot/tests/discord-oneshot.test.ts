@@ -147,7 +147,7 @@ it('clears the conversation and the workspace separately, and asks before cleari
   expect(await command('op', '/workspace tree')).toMatch(/notes\.txt/);
   expect(await command('op', '/workspace name tea notes')).toBe('Workspace: tea notes');
   expect(await command('op', '/workspace tree')).toMatch(/^tea notes\n```py\n📂 workspace\/\n/);
-  expect(await complete('op', '/workspace tree', '')).toEqual(['.scratch', '.scratch/user-attachments']);
+  expect(await complete('op', '/workspace tree', '')).toEqual(['.tmp-scratchpad', '.tmp-scratchpad/user-attachments']);
   const store = WorkspaceStore.at(stateDir);
   await store.save('reply:channel:op', 'result.txt', Buffer.from('saved result'), 'teapilot');
 

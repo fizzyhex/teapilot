@@ -76,7 +76,7 @@ export function describeFile(file: StoredFile): string {
  */
 export function internal(name: string): boolean {
   return name.split('/').some((part, index) =>
-    (part.startsWith('.') && !(index === 0 && (part === '.scratch' || name === '.gitignore')))
+    (part.startsWith('.') && !(index === 0 && (part === '.tmp-scratchpad' || name === '.gitignore')))
     || part === 'node_modules' || part === '__pycache__');
 }
 
@@ -177,7 +177,7 @@ export class WorkspaceStore {
   /** The conversation's folder, created on first use; files from before workspaces move in once. */
   folder(conversation: string): string {
     const folder = join(this.directory, this.id(conversation));
-    if (existsSync(folder)) return folder;
+    if (existsSync(folder)) { this.renameScratch(conversation, folder); return folder; }
     mkdirSync(this.directory, { recursive: true });
     const old = this.legacy && join(this.legacy, this.id(conversation));
     if (old && existsSync(old)) {
@@ -189,6 +189,16 @@ export class WorkspaceStore {
       rmSync(join(folder, 'index.json'), { force: true });
     } else mkdirSync(folder, { recursive: true });
     return folder;
+  }
+
+  /** Workspaces from before the scratchpad was renamed keep their scratch files: `.scratch/` moves once. */
+  private renameScratch(conversation: string, folder: string): void {
+    const old = join(folder, '.scratch'), current = join(folder, '.tmp-scratchpad');
+    if (!existsSync(old) || existsSync(current)) return;
+    try { renameSync(old, current); } catch { return; }
+    const index = this.index(conversation);
+    if (!index.files.some(file => file.name.startsWith('.scratch/'))) return;
+    this.write(conversation, { ...index, files: index.files.map(file => file.name.startsWith('.scratch/') ? { ...file, name: `.tmp-scratchpad/${file.name.slice('.scratch/'.length)}` } : file) });
   }
 
   private index(conversation: string): Index {
@@ -205,9 +215,13 @@ export class WorkspaceStore {
 
   /**
    * The conversation's scratchpad (workspace/scratch.ts): a folder inside its workspace, so sandboxed commands
-   * reach it as .scratch/ and people can browse its files. Not created here.
+   * reach it as .tmp-scratchpad/ and people can browse its files. Not created here.
    */
-  scratch(conversation: string): string { return join(this.directory, this.id(conversation), '.scratch'); }
+  scratch(conversation: string): string {
+    const folder = join(this.directory, this.id(conversation));
+    if (existsSync(folder)) this.renameScratch(conversation, folder);
+    return join(folder, '.tmp-scratchpad');
+  }
 
   /** The files people and teapilot can refer to, oldest first; internal folders are left out. */
   list(conversation: string): StoredFile[] { this.folder(conversation); return this.index(conversation).files; }
@@ -315,7 +329,7 @@ export class WorkspaceStore {
   /** Keeps a user's attachment in the scratchpad under a new name, never replacing an existing entry. */
   async saveAttachment(conversation: string, name: string, data: Buffer, from: string, type?: string): Promise<StoredFile> {
     let directory = this.folder(conversation);
-    for (const part of ['.scratch', 'user-attachments']) {
+    for (const part of ['.tmp-scratchpad', 'user-attachments']) {
       directory = join(directory, part);
       const info = lstatSync(directory, { throwIfNoEntry: false });
       if (!info) mkdirSync(directory);
@@ -328,7 +342,7 @@ export class WorkspaceStore {
     for (let copy = 0; ; copy++) {
       const candidate = copy ? `${stem}-${copy}${extension}` : clean;
       if (taken.has(candidate.toLowerCase())) continue;
-      try { return await this.keep(conversation, `.scratch/user-attachments/${candidate}`, data, from, type, true); }
+      try { return await this.keep(conversation, `.tmp-scratchpad/user-attachments/${candidate}`, data, from, type, true); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         taken.add(candidate.toLowerCase());
@@ -451,7 +465,7 @@ export class WorkspaceStore {
     const release = this.acquire([conversation]);
     try {
       const index = this.index(conversation);
-      index.files = index.files.filter(file => !file.name.startsWith('.scratch/'));
+      index.files = index.files.filter(file => !file.name.startsWith('.tmp-scratchpad/'));
       this.write(conversation, index);
       this.arrived.delete(conversation);
       rmSync(this.scratch(conversation), { recursive: true, force: true });
@@ -465,9 +479,9 @@ export class WorkspaceStore {
     try {
       const folder = this.folder(conversation);
       const entries = await readdir(folder).catch(() => [] as string[]);
-      for (const entry of entries) if (entry !== '.scratch') await rm(join(folder, entry), { recursive: true, force: true });
+      for (const entry of entries) if (entry !== '.tmp-scratchpad') await rm(join(folder, entry), { recursive: true, force: true });
       const index = this.index(conversation);
-      const kept = index.files.filter(file => file.name.startsWith('.scratch/'));
+      const kept = index.files.filter(file => file.name.startsWith('.tmp-scratchpad/'));
       const count = index.files.length - kept.length;
       index.files = kept;
       this.write(conversation, index);

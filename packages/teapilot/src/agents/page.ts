@@ -88,7 +88,7 @@ const percent = (share: number) => share >= 0.1 ? `${Math.round(share * 100)}%` 
 /** A place as the agent names it: relative to the root when inside it. */
 function shown(policy: ExecutionPolicy, path: string): string {
   const scratch = policy.scratch;
-  if (scratch && within(scratch, path, true) && scratch.endsWith('.scratch')) return `.scratch/${relative(scratch, path).split('\\').join('/')}`;
+  if (scratch && within(scratch, path, true) && scratch.endsWith('.tmp-scratchpad')) return `.tmp-scratchpad/${relative(scratch, path).split('\\').join('/')}`;
   return within(policy.root, path) ? relative(policy.root, path).split('\\').join('/') : path;
 }
 
@@ -139,7 +139,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
   async function destination(save: string): Promise<{ path: string; video: boolean } | string> {
     const type = extname(save).toLowerCase();
     if (type !== '.png' && !videoTypes.has(type)) return 'save takes a .png for the screenshot, or a .webp (animated, best for chat), .mp4 or .webm to record.';
-    if (isAbsolute(save) || !policy.owns(save)) return `save writes into ${policy.own ? 'the workspace' : 'the scratchpad (.scratch/)'}; give a path there.`;
+    if (isAbsolute(save) || !policy.owns(save)) return `save writes into ${policy.own ? 'the workspace' : 'the scratchpad (.tmp-scratchpad/)'}; give a path there.`;
     try { return { path: await policy.path(save, true), video: videoTypes.has(type) }; }
     catch (error) { if (error instanceof PolicyDenied) return `cannot save there: ${error.message}.`; throw error; }
   }

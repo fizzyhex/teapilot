@@ -11,7 +11,7 @@ const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function setup() {
   const f = await fixture(); cleanups.push(f.cleanup);
-  const scratch = join(f.cwd, '.scratch');
+  const scratch = join(f.cwd, '.tmp-scratchpad');
   return { ...f, scratch, plans: new PlanStore(scratch, 'task') };
 }
 
@@ -41,8 +41,8 @@ it('rejects linked plan directories', async () => {
 
 it('compacts plan bodies to neutral receipts while preserving surrounding assistant text', () => {
   const plan = { path: 'plans/maze.md', revision: 2, status: 'draft' as const };
-  expect(compactPlan('before\n<plan># maze\n1. build</plan>\nafter', plan)).toBe('before\n[saved plan: .scratch/plans/maze.md, revision 2, draft]\nafter');
-  expect(compactPlan('<PLAN>first</PLAN>\n<plan>second</plan>', { ...plan, status: 'approved' })).toBe('[saved plan: .scratch/plans/maze.md, revision 2, approved]\n[saved plan: .scratch/plans/maze.md, revision 2, approved]');
+  expect(compactPlan('before\n<plan># maze\n1. build</plan>\nafter', plan)).toBe('before\n[saved plan: .tmp-scratchpad/plans/maze.md, revision 2, draft]\nafter');
+  expect(compactPlan('<PLAN>first</PLAN>\n<plan>second</plan>', { ...plan, status: 'approved' })).toBe('[saved plan: .tmp-scratchpad/plans/maze.md, revision 2, approved]\n[saved plan: .tmp-scratchpad/plans/maze.md, revision 2, approved]');
   expect(compactPlan('which source should i use?', plan)).toBe('which source should i use?');
 });
 
@@ -75,7 +75,7 @@ it('persists host output before returning, survives forced compaction, and revis
     const summary = JSON.stringify(body.messages[0]).includes('context summarization assistant');
     if (phase === 1 && !summary && !readPlan) {
       readPlan = true;
-      return completion(response, { tool: { name: 'read', arguments: { path: `.scratch/${f.plans.current()!.path}` } } });
+      return completion(response, { tool: { name: 'read', arguments: { path: `.tmp-scratchpad/${f.plans.current()!.path}` } } });
     }
     completion(response, { text: summary ? 'earlier discussion omitted' : phase === 0 ? '<plan># tea maze\nexactly 3 rooms; exactly 2 leaves; no timers</plan>' : phase === 1 ? '<plan># tea maze\nexactly 3 rooms; exactly 2 leaves; no timers; add undo</plan>' : 'approved plan loaded' });
   });

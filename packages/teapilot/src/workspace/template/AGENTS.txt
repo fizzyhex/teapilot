@@ -11,7 +11,7 @@ STATUS.md # source-of-truth for current state of work
 
 docs/ # important cross-referenceable facts, gotchas and research conclusions
 utils/ # re-usable helpers
-.scratch/ # (scratchpad) temp files and utility scripts; cleared out regularly
+.tmp-scratchpad/ # (scratchpad) temp files and utility scripts; cleared out regularly
 ```
 
 ## History

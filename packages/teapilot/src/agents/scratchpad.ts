@@ -8,12 +8,12 @@ import type { ExecutionPolicy } from '../execution/policy.js';
 import { clip } from '../workspace/sandbox.js';
 import { keepResult, notKept, savedNote, Scratch, scratchLimits, type Saved } from '../workspace/scratch.js';
 
-// One idea per line, as askPrompt and workspacePrompt. `inWorkspace`: the scratchpad is .scratch/ in the workspace.
+// One idea per line, as askPrompt and workspacePrompt. `inWorkspace`: the scratchpad is .tmp-scratchpad/ in the workspace.
 export function scratchPrompt(scratch: Scratch, inWorkspace: boolean): string {
   const files = scratch.describe();
   return [
     inWorkspace
-      ? '- Your scratchpad is .scratch/ in the workspace: a temp folder for this session. Put helper scripts, intermediate data and notes there; knowing it\'ll be deleted after this chat.'
+      ? '- Your scratchpad is .tmp-scratchpad/ in the workspace: a temp folder for this session. Put helper scripts, intermediate data and notes there; knowing it\'ll be deleted after this chat.'
       : `- Your scratchpad is ${scratch.folder}: a temp folder for this session only. Put helper scripts, intermediate data and notes there; knowing it may be deleted after this chat.`,
     '- Long output is kept there in full: when you need a detail it left out, read or grep the saved file instead of running the command or reading the page again.',
     ...files ? [`- In the scratchpad: ${files}.`] : [],
@@ -58,7 +58,7 @@ export async function captureResult(scratch: Scratch | undefined, policy: Execut
   if (shells.has(tool)) {
     const command = String((args as { command?: unknown }).command ?? '');
     // Reading the scratchpad's own files again is not new output to keep.
-    if (command.includes(scratch.folder) || /(^|[\s"'/\\])\.scratch\b/.test(command)) return text.length <= previewChars ? undefined : { text: clip(text, previewChars) };
+    if (command.includes(scratch.folder) || /(^|[\s"'/\\])\.tmp-scratchpad\b/.test(command)) return text.length <= previewChars ? undefined : { text: clip(text, previewChars) };
     const temporary = piOutputFile(text, details);
     if (temporary) {
       const trailer = `. Full output: ${temporary}]`;
@@ -81,7 +81,7 @@ export function scratchTouched(scratch: Scratch, policy: ExecutionPolicy, tool: 
   const data = (args ?? {}) as { path?: unknown; command?: unknown };
   // File tools have made their path absolute by now.
   if (typeof data.path === 'string' && data.path && policy.inScratch(data.path)) return relative(scratch.folder, policy.resolve(data.path)).split(sep).join('/') || '.';
-  if (typeof data.command === 'string' && (data.command.includes(scratch.folder) || /(^|[\s"'/\\])\.scratch\b/.test(data.command))) return '(command)';
+  if (typeof data.command === 'string' && (data.command.includes(scratch.folder) || /(^|[\s"'/\\])\.tmp-scratchpad\b/.test(data.command))) return '(command)';
   return undefined;
 }
 
