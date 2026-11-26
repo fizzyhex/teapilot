@@ -1,6 +1,6 @@
 import { readFileSync, type Dirent } from 'node:fs';
 import { access, glob, open, readdir, readFile, stat } from 'node:fs/promises';
-import { join, relative, resolve, sep } from 'node:path';
+import { delimiter, join, relative, resolve, sep } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
 import {
   createBashTool, createEditTool, createEditToolDefinition, createFindTool, createGrepTool, createLsTool,
@@ -12,7 +12,7 @@ import { sniffImage } from '../discord/images.js';
 import { cleanChildEnvironment, protectedPart, within, type ExecutionPolicy } from '../execution/policy.js';
 import { IMAGE_MAX_BYTES, IMAGE_SIDE } from '../inference/context.js';
 import { gitBash } from '../execution/shell.js';
-import { ensureRipgrep } from '../workspace/toolchain.js';
+import { ensureRipgrep, findBlender } from '../workspace/toolchain.js';
 import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
 
 // The small execution context cannot afford a whole-file read; default to a window the model can page through with offset.
@@ -180,7 +180,15 @@ function guardedGrep(policy: ExecutionPolicy, stateDir: string): AgentTool {
  */
 function hostShell(root: string): AgentTool | undefined {
   if (!gitBash()) return undefined;
-  return createBashTool(root, { exposeSessionEnvironment: false, spawnHook: context => ({ ...context, env: cleanChildEnvironment() }) });
+  // Blender rarely puts itself on PATH; the host shell finds it as workspace commands do (workspace/toolchain.ts).
+  const blender = findBlender();
+  const env = () => {
+    const clean = cleanChildEnvironment();
+    const key = Object.keys(clean).find(name => name.toLowerCase() === 'path') ?? 'PATH';
+    if (blender) clean[key] = `${clean[key] ?? ''}${delimiter}${blender}`;
+    return clean;
+  };
+  return createBashTool(root, { exposeSessionEnvironment: false, spawnHook: context => ({ ...context, env: env() }) });
 }
 
 /** read, for a model that can see: a picture comes back as one, at the size a model is sent (inference/context.ts). */

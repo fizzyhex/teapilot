@@ -133,7 +133,7 @@ export class SrtSandbox implements WorkspaceSandbox {
     if (await stat(join(pandoc, windows ? 'pandoc.exe' : 'pandoc')).catch(() => undefined)) this.toolPath = [pandoc];
     const magick = imagemagickBin(this.stateDir);
     if (await stat(join(magick, windows ? 'magick.exe' : 'magick')).catch(() => undefined)) this.toolPath.push(magick);
-    const blender = await findBlender();
+    const blender = findBlender();
     if (blender) this.toolPath.push(blender);
     const tools: Tool[] = [];
     const probe = (command: string) => this.execute(this.probeFolder, command, { timeoutSeconds: 20, network: async () => false }).catch(() => undefined);

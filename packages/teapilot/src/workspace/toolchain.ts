@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { chmod, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -63,14 +63,15 @@ export const imagemagickBin = (stateDir: string, platform = process.platform) =>
  * Blender is too large to install for people; this finds a system-wide one the sandbox account can also run:
  * the newest under Program Files on Windows, the app bundle on macOS. Elsewhere it is found on PATH, or not at all.
  */
-export async function findBlender(platform = process.platform, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+export function findBlender(platform = process.platform, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (platform === 'darwin') return existsSync('/Applications/Blender.app/Contents/MacOS/Blender') ? '/Applications/Blender.app/Contents/MacOS' : undefined;
   if (platform !== 'win32') return undefined;
   const version = (name: string) => (name.match(/(\d+)\.(\d+)/) ?? []).slice(1).map(Number);
   const newer = (a: string, b: string) => { const [x, y] = [version(a), version(b)]; return (y[0] ?? 0) - (x[0] ?? 0) || (y[1] ?? 0) - (x[1] ?? 0); };
   for (const root of [env.ProgramFiles, env['ProgramFiles(x86)']].filter((path): path is string => Boolean(path))) {
     const foundation = join(root, 'Blender Foundation');
-    const installs = (await readdir(foundation).catch(() => [] as string[])).sort(newer);
+    let installs: string[];
+    try { installs = readdirSync(foundation).sort(newer); } catch { continue; }
     for (const name of installs) if (existsSync(join(foundation, name, 'blender.exe'))) return join(foundation, name);
   }
   return undefined;
