@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runHost } from '../src/host.js';
 import { SessionGrants } from '../src/execution/grants.js';
@@ -233,6 +233,22 @@ describe('real JevRouter SDK + pi loop with mock HTTP providers', () => {
     expect(result.capability).toBe('coder.normal');
     expect(inference).toBe(1);
     expect((await events(f.config)).find(e => e.type === 'routing_fallback')).toMatchObject({ capability: 'coder.normal', reason: 'low_confidence' });
+  });
+
+  it('an unconfident coder route works with the repository access a code session holds', async () => {
+    const tools: string[][] = [];
+    const f = await setup((body, req, res) => {
+      if (req.url === '/jev') jev(res, 'coder.normal', 0.1);
+      else if (req.url?.endsWith('/models')) res.end('{}');
+      else { tools.push(body.tools.map((tool: any) => tool.function.name)); completion(res, { text: 'done' }); }
+    });
+    await mkdir(join(f.cwd, '.git'));
+    const grants = await SessionGrants.create(f.cwd, f.config, 'code');
+    let approvals = 0;
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'make a blender scene', mode: 'code', authorization: grants }, { approve: async () => { approvals++; return true; } });
+    expect(result.capability).toBe('coder.normal');
+    expect(tools[0]).toEqual(expect.arrayContaining(['write', 'edit', 'bash']));
+    expect(approvals).toBe(0);
   });
 
   it('low confidence continues a bare hosted prompt as dialogue without asking for access', async () => {

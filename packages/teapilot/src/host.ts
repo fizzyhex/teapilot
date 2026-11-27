@@ -18,7 +18,7 @@ import { capabilities } from './routing/capabilities.js';
 import { Telemetry } from './telemetry/outcome.js';
 import { assessCandidate } from './routing/selection.js';
 import { checkSearch, searchRepair } from './search.js';
-import { sideReadable, withPrerequisites, workloadFor, type Mode, type SessionGrants, type Permission } from './execution/grants.js';
+import { repositoryPermissions, sideReadable, withPrerequisites, workloadFor, type Mode, type SessionGrants, type Permission } from './execution/grants.js';
 import { capabilityPlanner, conversationQuestions, playQuestion, readCasual, readPlayGrant, readRoutingPlan, readWebAutoGrant, teachatIdentityQuestion, readTeachatIdentity, type TeachatIdentityAnswer, type WebBasis } from './routing/intent.js';
 import { markWork } from './teachat/busy.js';
 import { directTier, effectiveProfile, modelFor, profileFor, thinkingFor } from './routing/execution.js';
@@ -221,7 +221,12 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       }
     }
     for (const permission of withPrerequisites(required)) if (!activePermissions.includes(permission) && !(permission === 'web.search' && searchDisabled)) activePermissions.push(permission);
+    // Repository access the session already holds comes along: shell without the file tools it already has would leave heredocs.
+    if (required.some(permission => repositoryPermissions.includes(permission))) holdRepository();
     return true;
+  };
+  const holdRepository = () => {
+    for (const permission of repositoryPermissions) if (request.authorization?.allows(permission) && (!request.side || sideReadable(permission)) && !activePermissions.includes(permission)) activePermissions.push(permission);
   };
   const incomplete = (attempt: AttemptResult, fallback?: string) => {
     const stop = attempt.stopped ?? attempt.reason ?? 'incomplete';
@@ -403,6 +408,8 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         if (web.length && !await activate(web, 'Planned for your request before starting.')) return await finish(false, 'approval_denied', accessFailure!);
         if (rest.length && !await activate(rest, 'Planned for your request before starting.')) return await finish(false, 'approval_denied', accessFailure!);
       }
+      // Without a confident plan, a coder attempt still works in the repository with the access the session holds.
+      else if (selectedWorkload === 'coder') holdRepository();
       // Jev can also establish a web.search basis without a confident access plan (or when the plan
       // did not ask for search), so grant it whenever it is usable rather than waiting for a mid-run request.
       // Where search needs no approval anyway (Discord), a missed basis must not leave the model answering from memory.
