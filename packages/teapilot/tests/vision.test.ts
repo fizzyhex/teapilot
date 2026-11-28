@@ -163,22 +163,70 @@ it('admits a request with pictures that would be far over the limit counted as t
   expect(sentPictures(bodies[0])).toHaveLength(1);
 });
 
-it('replaces pictures in saved steps, and in a long run all but the newest two', () => {
+it('keeps uploads and the three newest tool pictures, including within a single result', () => {
   const picture = (id: string) => ({ type: 'image' as const, data: `data-${id}`, mimeType: 'image/png' });
-  const result = (id: string, toolCallId: string): Message => ({ role: 'toolResult', toolCallId, toolName: 'read', content: [{ type: 'text', text: `read ${id}` }, picture(id)], isError: false, timestamp: 0 });
+  const result = (id: string, toolCallId: string): Extract<Message, { role: 'toolResult' }> => ({ role: 'toolResult', toolCallId, toolName: 'read', content: [{ type: 'text', text: `read ${id}` }, picture(id)], isError: false, timestamp: 0 });
   const call = (id: string): Message => ({ role: 'assistant', content: [{ type: 'toolCall', id, name: 'read', arguments: { path: id } }], api: 'openai-completions', provider: 'p', model: 'm', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'toolUse', timestamp: 0 });
   const user: Message = { role: 'user', content: [{ type: 'text', text: 'look' }, picture('attached')], timestamp: 0 };
-  const messages = [user, call('a'), result('a', 'a'), call('b'), result('b', 'b'), call('c'), result('c', 'c')];
+  const batch = result('b', 'b');
+  batch.content.push(picture('c'), picture('d'), { type: 'text', text: 'still here' }, picture('e'));
+  const messages = [user, call('a'), result('a', 'a'), call('b'), batch];
   const kept = withoutOldPictures(messages);
-  expect(JSON.stringify(kept)).not.toContain('data-attached');
-  expect(JSON.stringify(kept)).not.toContain('data-a');
-  expect(JSON.stringify(kept)).toContain('data-b');
-  expect(JSON.stringify(kept)).toContain('data-c');
-  expect(JSON.stringify(kept)).toContain('no longer shown');
+  expect(kept[0]).toBe(user);
+  expect(kept.at(-1)).toMatchObject({ content: [
+    { type: 'text', text: 'read b' }, { type: 'text', text: expect.stringContaining('no longer shown') },
+    picture('c'), picture('d'), { type: 'text', text: 'still here' }, picture('e'),
+  ] });
+  expect(kept[2]).toMatchObject({ content: [
+    { type: 'text', text: 'read a' }, { type: 'text', text: expect.stringContaining('no longer shown') },
+  ] });
   // The same array comes back when nothing is cut, and the originals are never changed.
   expect(withoutOldPictures(kept)).toBe(kept);
   expect(JSON.stringify(messages)).toContain('data-attached');
   const steps = turnSteps(messages);
   expect(JSON.stringify(steps)).not.toContain('data-');
   expect(JSON.stringify(steps)).toContain('picture not kept in history');
+});
+
+it('prunes every 25 tool calls and keeps subsequent reads between passes', async () => {
+  const pictures: string[][] = [];
+  const read = (path: string) => ({ name: 'read', arguments: { path } });
+  const notes = (count: number) => Array.from({ length: count }, () => read('notes.txt'));
+  const f = await setup((body, _req, res) => {
+    pictures.push(sentPictures(body));
+    if (pictures.length === 1) completion(res, { tools: [...notes(20), ...Array.from({ length: 4 }, () => read('tree.png'))] });
+    else if (pictures.length <= 3) completion(res, { tool: read('tree.png') });
+    else if (pictures.length === 4) completion(res, { tools: notes(24) });
+    else completion(res, { text: 'done' });
+  });
+  f.config.compaction = { enabled: false };
+  Object.assign(f.config.models.capable, { contextTokens: 65536 });
+  const attached = await png(32, 32), tree = await png();
+  await f.store.save('dm:1', 'attachment.png', attached, 'op');
+  await f.store.save('dm:1', 'tree.png', tree, 'op');
+  await f.store.save('dm:1', 'notes.txt', Buffer.from('notes'), 'op');
+  const result = await runAttempt({ ...f, ...f.base, prompt: 'compare the images', activePermissions: ['inference'],
+    workspace: f.workspace, scratch: f.store.scratch('dm:1'), images: ['attachment.png'] });
+  expect(result).toMatchObject({ success: true, toolCalls: 50 });
+  const attachment = `data:image/png;base64,${attached.toString('base64')}`;
+  const treeImage = `data:image/png;base64,${tree.toString('base64')}`;
+  expect(pictures.map(images => images.filter(image => image === attachment).length)).toEqual([1, 1, 1, 1, 1]);
+  expect(pictures.map(images => images.filter(image => image === treeImage).length)).toEqual([0, 4, 3, 4, 3]);
+});
+
+it('prunes after 25 model turns when fewer tools have run', async () => {
+  const counts: number[] = [];
+  const f = await setup((body, _req, res) => {
+    counts.push(sentPictures(body).length);
+    if (counts.length === 1) completion(res, { tools: Array.from({ length: 4 }, () => ({ name: 'read', arguments: { path: 'tree.png' } })) });
+    else if (counts.length <= 25) completion(res, { tool: { name: 'unavailable_tool', arguments: {} } });
+    else completion(res, { text: 'done' });
+  });
+  f.config.compaction = { enabled: false };
+  Object.assign(f.config.models.capable, { contextTokens: 65536 });
+  await f.store.save('dm:1', 'tree.png', await png(), 'op');
+  const result = await runAttempt({ ...f, ...f.base, prompt: 'compare the images', activePermissions: ['inference'],
+    workspace: f.workspace, scratch: f.store.scratch('dm:1') });
+  expect(result).toMatchObject({ success: true, turns: 26, toolCalls: 4 });
+  expect(counts).toEqual([0, ...Array(24).fill(4), 3]);
 });

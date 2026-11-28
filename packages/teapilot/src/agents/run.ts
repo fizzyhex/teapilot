@@ -509,6 +509,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const opening = { lead, history: new Set<unknown>(history) };
   // What the model saw last: the loop's own messages, which grow in place until a request replaces them.
   let live: unknown[] = [];
+  const picturePruneInterval = 25;
+  let lastPicturePrune = { tools: 0, turns: 0 };
   // Messages cut down before a request (old thinking, superseded reads) are copies; the agent and transcript know the originals.
   const originals = new WeakMap<object, object>();
   const original = <T extends object>(message: T): T => (originals.get(message) as T | undefined) ?? message;
@@ -561,7 +563,11 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     const given = projected as Message[];
     // A model rewriting an app several times otherwise fills the window with versions already replaced.
     let messages = playing ? supersedePlayCalls(given, estimateValueTokens(given) > (profile.contextTokens - replyRoom(profile)) / 2) : given;
-    messages = withoutOldPictures(withoutOldThinking(supersedeReads(messages, path => activePathPolicy().resolve(path))));
+    messages = withoutOldThinking(supersedeReads(messages, path => activePathPolicy().resolve(path)));
+    if (evidence.toolCalls - lastPicturePrune.tools >= picturePruneInterval || inference.turns - lastPicturePrune.turns >= picturePruneInterval) {
+      messages = withoutOldPictures(messages);
+      lastPicturePrune = { tools: evidence.toolCalls, turns: inference.turns };
+    }
     messages.forEach((message, index) => { if (message !== given[index]) originals.set(message, original(given[index]!)); });
     const trimmed = messages === context.messages ? context : { ...context, messages };
     // Compact from the complete evidence before applying the independent recent-results display window.

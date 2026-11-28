@@ -8,30 +8,34 @@ import { DEFAULT_READ_LINES } from './tools.js';
 type Model = { provider: string; id: string };
 
 /** `message` with pictures swapped for what `replace` returns (a part it leaves undefined stays); the same message when none is. */
-function replacePictures(message: Message, replace: (picture: ImageContent) => TextContent | undefined): Message {
-  if (message.role === 'assistant' || typeof message.content === 'string' || !message.content.some(part => part.type === 'image')) return message;
-  let changed = false;
-  const content = message.content.map(part => {
-    const note = part.type === 'image' ? replace(part) : undefined;
-    changed ||= Boolean(note);
-    return note ?? part;
-  });
-  return changed ? { ...message, content } as Message : message;
+function replacePictures(message: Message, replace: (picture: ImageContent) => TextContent | undefined, newestFirst = false): Message {
+  if ((message.role !== 'user' && message.role !== 'toolResult') || typeof message.content === 'string') return message;
+  let content: Array<TextContent | ImageContent> | undefined;
+  for (let offset = 0; offset < message.content.length; offset++) {
+    const index = newestFirst ? message.content.length - 1 - offset : offset;
+    const part = message.content[index]!;
+    if (part.type !== 'image') continue;
+    const note = replace(part);
+    if (note) (content ??= [...message.content])[index] = note;
+  }
+  return content ? { ...message, content } : message;
 }
 const hiddenPicture = (why: string): TextContent => ({ type: 'text', text: `[picture ${why}; read the file again to see it]` });
 /** The message as a transcript keeps it: a picture is a note, since its bytes are in the workspace file. */
 export const withoutPictures = (message: Message): Message => replacePictures(message, () => hiddenPicture('not kept in the transcript'));
 
 /**
- * The messages with every picture but the newest `keep` swapped for a note, as one model call is sent them: a
- * picture costs about a thousand tokens each time it is sent. Returns the same array when nothing changes.
+ * Replace all but the newest tool pictures with notes. User attachments stay in context and do not count
+ * toward the limit. Returns the same array when nothing changes.
  */
-export function withoutOldPictures(messages: Message[], keep = 2): Message[] {
+export function withoutOldPictures(messages: Message[], keep = 3): Message[] {
   let shown = 0, changed = false;
   const result = [...messages];
   for (let index = messages.length - 1; index >= 0; index--) {
-    const message = replacePictures(messages[index]!, () => shown++ < keep ? undefined : hiddenPicture('no longer shown, to save room'));
-    if (message !== messages[index]) { result[index] = message; changed = true; }
+    const message = messages[index]!;
+    if (message.role !== 'toolResult') continue;
+    const pruned = replacePictures(message, () => shown++ < keep ? undefined : hiddenPicture('pruned to save context'), true);
+    if (pruned !== message) { result[index] = pruned; changed = true; }
   }
   return changed ? result : messages;
 }
@@ -229,6 +233,8 @@ export function supersedeReads(messages: Message[], resolve: (path: string) => s
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!;
     if (message.role !== 'toolResult' || message.toolName !== 'read' || message.isError) continue;
+    // Images can show different states of the same file and have their own retention window.
+    if (message.content.some(part => part.type === 'image')) continue;
     const read = reads.get(message.toolCallId);
     if (!read) continue;
     if (!newer.some(later => later.file === read.file && later.from <= read.from && later.to >= read.to)) { newer.push(read); continue; }
