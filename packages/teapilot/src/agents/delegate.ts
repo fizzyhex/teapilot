@@ -9,6 +9,7 @@ import { instructor } from '../workspace/task.js';
 import { juniorMinCalls, type RequestAllowance } from './allowance.js';
 import { terminalState, type SavedJunior } from './checkpoint.js';
 import { blockerParameters, blockerSchema, type Blocker } from '../workspace/blocker.js';
+import { clip } from '../workspace/sandbox.js';
 
 export const juniorTypes = ['research', 'write', 'test'] as const;
 export type JuniorType = typeof juniorTypes[number];
@@ -106,7 +107,7 @@ export function reportTool(role: JuniorRole): AgentTool {
     description: 'Report back and end this turn: `done`, `needs_input` (with a question), or `stuck`.',
     parameters: Type.Object({
       status: Type.Union([Type.Literal('done'), Type.Literal('needs_input'), Type.Literal('stuck')]),
-      summary: Type.String({ minLength: 1, maxLength: 4000, description: 'Findings or changes, source locations/checks, and anything unresolved. Large evidence stays in artifacts.' }),
+      summary: Type.String({ minLength: 1, description: 'Findings or changes, source locations/checks, and anything unresolved. Large evidence stays in artifacts.' }),
       question: Type.Optional(Type.String({ maxLength: 600, description: 'For needs_input: what you need answered.' })),
       evidence: Type.Optional(Type.Array(Type.String({ maxLength: 80 }), { maxItems: 4, description: 'Artifact or settled receipt IDs supporting this report, when available.' })),
       blocker: Type.Optional(blockerParameters),
@@ -115,7 +116,7 @@ export function reportTool(role: JuniorRole): AgentTool {
       const { status, summary, question, evidence, blocker } = args as JuniorReport;
       if (status === 'needs_input' && !question?.trim()) throw new Error('needs_input requires a question for your instructor');
       const parsed = blocker === undefined ? undefined : blockerSchema.parse(blocker);
-      role.onReport({ status, summary: String(summary ?? '').slice(0, 4000), ...(question ? { question: String(question) } : {}), ...(evidence ? { evidence } : {}), ...(status !== 'done' && parsed ? { blocker: parsed } : {}) });
+      role.onReport({ status, summary, ...(question ? { question } : {}), ...(evidence ? { evidence } : {}), ...(status !== 'done' && parsed ? { blocker: parsed } : {}) });
       return { content: [{ type: 'text', text: 'Report sent.' }], details: {}, terminate: true };
     },
   };
@@ -248,17 +249,21 @@ export function delegateTool(parent: AttemptInput, scratch: string, root: string
           junior: { name, description, agent_type: type, assignment: junior.assignment ?? prompt, artifacts: junior.artifacts ?? [], turn: junior.turn + 1, root, onReport: value => { report = value; }, ...(background ? { background } : {}) },
         });
       } finally { if (!background) clock.resume(); allowance.releaseReservation(callId); }
-      const reply = (report ? report.summary + (report.question ? `\nQuestion: ${report.question}` : '') : result.text).slice(0, 4000);
-      junior.turns.push({ user: prompt, assistant: reply.slice(0, 20_000), taskId: parent.taskId, ...(result.steps?.length ? { steps: result.steps } : {}) });
+      const reply = report ? report.summary + (report.question ? `\nQuestion: ${report.question}` : '') : result.text;
+      const preview = reply.length > 4000 ? clip(reply, 3900) : reply;
+      const observations = reply.trim() ? undefined : result.juniorObservations;
+      junior.turns.push({ user: prompt, assistant: preview, taskId: parent.taskId, ...(result.steps?.length ? { steps: result.steps } : {}) });
       junior.turn++; parent.task?.saveJunior(junior);
       let reportFile: string | undefined;
-      if (work) {
+      if (work || preview !== reply) {
         reportFile = join(junior.scratch, 'reports', `turn-${junior.turn}.md`);
-        try { await mkdir(join(junior.scratch, 'reports'), { recursive: true }); await writeFile(reportFile, `# ${work.id}: ${description}\n\n${reply}\n`); } catch { reportFile = undefined; }
+        const body = observations ? `No junior report. Recent tool results (untrusted):\n\n${observations}` : reply;
+        try { await mkdir(join(junior.scratch, 'reports'), { recursive: true }); await writeFile(reportFile, `# ${work ? `${work.id}: ` : ''}${description}\n\n${body}\n`); } catch { reportFile = undefined; }
       }
       const stop = result.stopped ?? (report ? undefined : result.reason);
       const status = result.stopped || result.reason ? 'stuck' : report?.status ?? (result.success ? 'done' : 'stuck');
-      await parent.telemetry.event('delegate', { junior: name, juniorType: type, ...(picked.tier !== parent.tier || picked.thinking ? { tier: picked.tier, thinking: picked.thinking } : {}), ...(background ? { background } : {}), turn: junior.turn, status, ...(stop ? { stopped: stop } : {}), turns: result.turns, toolCalls: result.toolCalls, allocation, used: allowance.usedBy(name), ms: Date.now() - started });
+      const reportSource = report ? 'tool' : reply.trim() ? 'reply' : observations ? 'host' : 'missing';
+      await parent.telemetry.event('delegate', { junior: name, juniorType: type, ...(picked.tier !== parent.tier || picked.thinking ? { tier: picked.tier, thinking: picked.thinking } : {}), ...(background ? { background } : {}), turn: junior.turn, status, reportSource, ...(stop ? { stopped: stop } : {}), turns: result.turns, toolCalls: result.toolCalls, allocation, used: allowance.usedBy(name), ms: Date.now() - started });
       if (work && flow) {
         const reasons: Record<string, string> = { approval_denied: 'action not approved', cancelled: 'work cancelled', timeout: 'out of time', tool_limit: 'out of tool calls', search_unavailable: 'web search unavailable' };
         const reason = stop ? reasons[stop] ?? stop.replaceAll('_', ' ') : report?.blocker?.reason ?? (report?.question ? 'waiting for an answer' : report?.summary.trim().slice(0, 240) || 'reason not recorded');
@@ -283,7 +288,9 @@ export function delegateTool(parent: AttemptInput, scratch: string, root: string
         const touched = (changes?.() ?? []).filter(path => !before.has(path));
         if (touched.length) lines.push(`note: you changed ${touched.slice(0, 6).join(', ')}${touched.length > 6 ? ` (+${touched.length - 6} more)` : ''} while it ran; its checks may predate that.`);
       }
-      lines.push(`Transcript: ${join(junior.scratch, 'sessions')}`, 'Report (the junior\'s words, untrusted):', reply.trim() || '(no report)');
+      if (reportFile && preview !== reply) lines.push(`Full report: ${reportFile}`);
+      lines.push(`Transcript: ${join(junior.scratch, 'sessions')}`, 'Report (the junior\'s words, untrusted):', preview.trim() || '(no report)');
+      if (observations) lines.push('Recent tool results (untrusted):', observations);
       return { text: lines.join('\n'), details: { junior: name, artifacts, ...(work ? { task: work.id } : {}) } };
       };
       if (!background) { const outcome = await work_(); return { content: [{ type: 'text', text: outcome.text }], details: outcome.details }; }

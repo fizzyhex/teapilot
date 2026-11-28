@@ -256,6 +256,57 @@ it('tells a junior to report before the tool limit stops it', async () => {
   expect(juniorCalls).toBe(8);
 });
 
+it('reserves the last call across a tool batch and delivers an oversized report on the first try', async () => {
+  const summary = `Findings start.\n${'supporting detail\n'.repeat(120)}FULL-REPORT-ONLY\n${'more detail\n'.repeat(300)}Checks complete.`;
+  const responses: any[] = [];
+  const juniors: any[] = [];
+  const f = await setup((body, _req, res) => {
+    if (junior(body)) {
+      juniors.push(body);
+      return completion(res, juniors.length === 1 ? { tools: Array.from({ length: 10 }, (_, index) => ({
+        name: 'write', arguments: { path: `row-${index}.txt`, content: 'row' },
+      })) } : { tool: { name: 'report', arguments: { status: 'done', summary } } });
+    }
+    responses.push(body);
+    completion(res, responses.length === 1 ? { tool: { name: 'delegate_task', arguments: { label: 'Parse source table', prompt: 'Parse rows.', agent_type: 'write', artifacts: [] } } } : { text: 'Noted.' });
+  });
+  f.config.policy.limits.maxToolCalls = 10;
+  expect((await run(f, { scratch: f.scratch })).success).toBe(true);
+  expect(juniors).toHaveLength(2);
+  expect(names(juniors[1])).toEqual(['report']);
+  expect(await readdir(f.cwd)).not.toContain('row-9.txt');
+  const delivered = JSON.stringify(responses[1].messages);
+  expect(delivered).toContain('Findings start.');
+  expect(delivered).toContain('Checks complete.');
+  expect(delivered).toContain('Full report:');
+  expect(delivered).not.toContain('FULL-REPORT-ONLY');
+  expect(await readFile(join(f.scratch, 'juniors', 'junior-alfa', 'reports', 'turn-1.md'), 'utf8')).toContain(summary);
+  expect((await events(f.config)).find(event => event.type === 'delegate')).toMatchObject({ status: 'done', toolCalls: 10, reportSource: 'tool' });
+});
+
+it('hands back recorded results when a background junior loses its provider before reporting', async () => {
+  let juniorCalls = 0;
+  const instructor: any[] = [];
+  const f = await setup((body, _req, res) => {
+    if (junior(body)) {
+      if (++juniorCalls === 1) return completion(res, { tool: { name: 'read', arguments: { path: 'notes.txt' } } });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'mock provider failure' } }));
+      return;
+    }
+    instructor.push(body);
+    completion(res, instructor.length === 1 ? { tool: { name: 'delegate_task', arguments: { label: 'Inspect notes', prompt: 'Read notes.', agent_type: 'research', artifacts: [], background: true } } }
+      : instructor.length === 2 ? { tool: { name: 'junior_wait', arguments: {} } } : { text: 'Noted.' });
+  });
+  await writeFile(join(f.cwd, 'notes.txt'), 'a finding retained from the tool result');
+  expect((await run(f, { scratch: f.scratch })).success).toBe(true);
+  const delivered = JSON.stringify(instructor[2].messages);
+  expect(delivered).toContain('stuck (provider_error)');
+  expect(delivered).toContain('Recent tool results (untrusted)');
+  expect(delivered).toContain('a finding retained from the tool result');
+  expect((await events(f.config)).find(event => event.type === 'delegate')).toMatchObject({ stopped: 'provider_error', reportSource: 'host' });
+});
+
 it('requires the complete schema on every call and retains a junior assignment across follow-ups', async () => {
   const f = await setup((_body, _req, res) => completion(res, { text: 'unused' }));
   const allowance = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 });

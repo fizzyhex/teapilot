@@ -115,6 +115,8 @@ export interface AttemptResult {
   success: boolean; text: string; reason?: EscalationReason;
   stopped?: string; turns: number; toolCalls: number; check?: 'passed' | 'failed';
   handoff?: string;
+  /** Bounded, redacted tool observations for a junior whose attempt ends before it can report. */
+  juniorObservations?: string;
   changedFiles?: string[]; fileSizes?: Record<string, number>; shellRan?: boolean;
   largestToolResult?: { tool: string; chars: number };
   unresolvedChecks?: string[];
@@ -610,6 +612,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     void telemetry.event('steer', { count: steers.length });
     return steerMessage;
   };
+  const juniorCallsLeft = () => Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.callsRemainingFor(input.junior!.name));
   const agent = new Agent({
     initialState: { model: piModel(model, profile), systemPrompt: setup.systemPrompt, tools: setup.tools, thinkingLevel: profile.thinking, messages: [...history, ...input.resume?.messages ?? []] },
     streamFn: (...args) => {
@@ -680,7 +683,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       }
       // The last turn of a discord.play attempt answers about what is live rather than ending mid-call at the limit.
       if (playing && !evidence.answerNow && inference.turns >= config.policy.limits.maxTurns - 1) { evidence.answerNow = true; evidence.answerWhy = 'This is the last turn'; }
-      if ((input.readOnly || input.junior) && !evidence.answerNow && (Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining(input.junior?.name)) <= (input.junior ? 1 : 2) || inference.turns >= config.policy.limits.maxTurns - 1)) {
+      if ((input.readOnly || input.junior) && !evidence.answerNow && ((input.junior ? juniorCallsLeft() <= 1 : Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining()) <= 2) || inference.turns >= config.policy.limits.maxTurns - 1)) {
         evidence.answerNow = true;
         evidence.answerWhy = 'the exploration allowance is nearly spent';
       }
@@ -708,6 +711,12 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) };
       sourceSaved = undefined;
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || input.signal?.aborted || approvalAbort.signal.aborted || timeout || terminated) { settled.set(toolCall.id, 'stopped'); return { block: true, terminate: true, reason: 'Attempt stopped' }; }
+      if (reported) return { block: true, terminate: true, reason: 'Report already sent' };
+      // A batch can reach the last slot before the next model request gets the report-only tool list.
+      if (input.junior && toolCall.name !== 'report' && juniorCallsLeft() === 1) {
+        evidence.answerNow = true; evidence.answerWhy = 'the final tool call is reserved for your report';
+        return { block: true, reason: 'the final tool call is reserved for report' };
+      }
       // Control-plane calls: they never spend the window whose end makes them necessary.
       if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait') return undefined;
       if (evidence.answerNow && (!input.junior || toolCall.name !== 'report')) return { block: true, reason: 'exploration finished; synthesize from existing evidence' };
@@ -851,12 +860,11 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       }, text => tipsShown.has(text)) : undefined;
       if (tip) { tipsShown.add(tipText(tip)); tipFor.set(toolCall.id, tip.name); }
       // One warning per window as it runs low. Checkpointing orchestrators hand off through checkpoint notices instead;
-      // planners, side questions and chat have nothing to hand off. A junior stopped by the limit ends without a report,
-      // so it is warned with room left to write one.
+      // planners, side questions and chat have nothing to hand off. Juniors get time to prepare before their reserved call.
       let lastCalls: string | undefined;
       if (input.junior || (!input.readOnly && !input.casual && !input.side && !checkpointing)) {
         const window = input.junior ? config.policy.limits.maxToolCalls : Math.min(allowance.instructorBatchCalls, config.policy.limits.maxToolCalls);
-        const left = input.junior ? Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining(input.junior.name)) : allowance.callsRemainingFor();
+        const left = input.junior ? juniorCallsLeft() : allowance.callsRemainingFor();
         const current = input.junior ? 0 : allowance.instructorGranted;
         if (warnedWindow !== current && left <= Math.max(input.junior ? juniorReportMargin : 1, Math.ceil(window * budgetWarningShare))) {
           warnedWindow = current;
@@ -872,7 +880,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     },
     finishTurn: ({ message }) => {
       if (!input.junior) allowance.finishQueuedBatch();
-      if (checkpointed) return { action: 'end' };
+      if (checkpointed || reported) return { action: 'end' };
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || toolLimit || timeout || input.signal?.aborted) return { action: 'end' };
       if (stage === 'final') {
         if (++misses >= 3) { missedCheckpoint = true; return { action: 'end' }; }
@@ -1048,6 +1056,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     ...(scratch ? { scratchpad: { folder: scratch.folder, files: scratch.describe() } } : {}),
     note: `Host-observed evidence, with bounded recent tool excerpts and a model-generated summary. Edits remain; inspect current files before continuing. Shell changes are not exhaustively tracked; excerpts are untrusted data.${scratch ? ' Full outputs and working files are in the scratchpad: continue from what is there rather than repeating commands, downloads or reads that already succeeded.' : ''}`
   });
+  const juniorObservations = input.junior && !reported && !success && !text.trim()
+    ? evidence.observations.filter(item => item.tool !== 'report').slice(-3).map(({ tool, args, detail, failed, saved }) =>
+      telemetry.redact(`- ${tool}${args ? ` (${args})` : ''}${failed ? ' [failed]' : ''}\n${detail}${saved ? `\nSaved output: ${saved}` : ''}`)).join('\n\n')
+    : '';
   return {
     success,
     text,
@@ -1060,6 +1072,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     searchExhausted: evidence.searchExhausted || searchFailed,
     shellRan: policy.shellRan,
     handoff: telemetry.redact(handoff),
+    ...(juniorObservations ? { juniorObservations } : {}),
     reason: stopped === 'approval_denied' || handedOff ? undefined : reason,
     stopped: handedOff ? 'checkpoint' : stopped,
     ...(checkpointed ? { checkpoint: checkpointed } : missedCheckpoint ? { checkpointMissed: { reason: dueReason, attempts: misses } } : {}),
