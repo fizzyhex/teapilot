@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agentBrowserConfig, agentBrowserEnvironment, agentBrowserJson, browserLaunchArgs, type Runner } from '../agent-browser.js';
 import type { AddressPolicy } from '../policy.js';
 import { Cdp, CdpTimeout } from './cdp.js';
-import { PageControls } from './controls.js';
+import { PageControls, type InputObserver, type Point } from './controls.js';
 import { PageHost, type Refusal, type SiteFiles } from './host.js';
 import { helperSource } from './input.js';
 import { pointerLockShim } from './pointer.js';
@@ -81,9 +81,14 @@ export class PageSession {
   private readonly requests = new Map<string, { url: string; method: string }>();
   private readonly loading = new Set<string>();
   private loaded?: () => void;
+  private mainFrame?: string;
+  private mainLoading = false;
+  private navigationVersion = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private active?: { id: string; cancel: AbortController; controls: PageControls; queue: Promise<void> };
   private readonly cursor = { x: 640, y: 400 };
+  private pointerLocked = false;
+  private readonly pointerChanges: boolean[] = [];
   private heartbeat?: NodeJS.Timeout;
   private renewing?: Promise<unknown>;
   viewport: Viewport = viewports.desktop;
@@ -103,6 +108,7 @@ export class PageSession {
   }
 
   get open(): boolean { return Boolean(this.cdp?.open && this.page); }
+  get pointerLockActive(): boolean { return this.pointerLocked; }
 
   private disconnect(): void {
     clearInterval(this.heartbeat);
@@ -111,11 +117,14 @@ export class PageSession {
     this.cdp = undefined;
     this.page = undefined;
     this.sessions.clear();
+    this.mainFrame = undefined;
+    this.mainLoading = false;
+    this.notePointerLock(false);
   }
 
   /** If Chrome stops answering page commands, the next navigation starts with a fresh browser. */
-  private async pageCommand<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    try { return await this.cdp!.send<T>(method, params, this.page); }
+  private async pageCommand<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
+    try { return await this.cdp!.send<T>(method, params, this.page, undefined, signal); }
     catch (error) {
       if (error instanceof CdpTimeout) this.disconnect();
       throw error;
@@ -235,15 +244,29 @@ export class PageSession {
       this.failure(`${errorText.replace(/^net::/, '')} ${request.method} ${this.shortUrl(request.url)}`);
     });
     cdp.on('Page.loadEventFired', (_params, sessionId) => { if (sessionId === this.page) this.loaded?.(); });
+    cdp.on('Page.frameStartedLoading', (params, sessionId) => {
+      if (sessionId === this.page && params.frameId === this.mainFrame) {
+        this.mainLoading = true;
+        this.navigationVersion++;
+      }
+    });
+    cdp.on('Page.frameStoppedLoading', (params, sessionId) => {
+      if (sessionId === this.page && params.frameId === this.mainFrame) this.mainLoading = false;
+    });
     cdp.on('Page.frameNavigated', (params, sessionId) => {
-      const frame = (params as { frame: { parentId?: string; url: string } }).frame;
-      if (sessionId === this.page && !frame.parentId) this.url = frame.url;
+      const frame = (params as { frame: { id: string; parentId?: string; url: string } }).frame;
+      if (sessionId === this.page && !frame.parentId) {
+        this.mainFrame = frame.id;
+        this.navigationVersion++;
+        this.url = frame.url;
+        this.notePointerLock(false);
+      }
     });
     cdp.on('Runtime.bindingCalled', (params, sessionId) => {
       if (!ours(sessionId)) return;
       const { name, payload, executionContextId } = params as { name: string; payload: string; executionContextId: number };
       if (name === '__teapilotInput' && sessionId === this.page) void this.input(payload, executionContextId);
-      if (name === '__teapilotNotice') this.notice(payload);
+      if (name === '__teapilotNotice') this.notice(payload, sessionId === this.page);
     });
   }
 
@@ -265,12 +288,13 @@ export class PageSession {
   private refuse(url: string, reason: string): void { if (!this.events.refused.some(entry => entry.url === url) && this.events.refused.length < 30) this.events.refused.push({ url, reason }); }
   private settled(requestId: string): void { this.loading.delete(requestId); }
   private get webrtc(): boolean { return this.options.webrtc !== false; }
-  /** What the WebRTC guard reports, listed with the page's refused requests. */
-  private notice(payload: string): void {
+  /** Page shim events such as pointer lock and refused WebRTC connections. */
+  private notice(payload: string, main: boolean): void {
     let kind: unknown, detail: unknown;
     try { ({ kind, detail } = JSON.parse(payload) as { kind?: unknown; detail?: unknown }); } catch { return; }
     const where = String(detail ?? '').slice(0, 100);
-    if (kind === 'off') this.refuse('webrtc', 'direct (peer-to-peer) connections are off in this browser (PAGE_WEBRTC=off), whatever the network');
+    if (kind === 'pointerLock' && main && typeof detail === 'boolean') this.notePointerLock(detail);
+    else if (kind === 'off') this.refuse('webrtc', 'direct (peer-to-peer) connections are off in this browser (PAGE_WEBRTC=off), whatever the network');
     else if (kind === 'candidate') this.refuse(`webrtc ${where}`, 'private and local addresses are never reached; a peer there can still connect from its side');
     else if (kind === 'server') this.refuse(`webrtc server ${where}`, 'private and local addresses are never reached');
   }
@@ -288,6 +312,23 @@ export class PageSession {
     this.events = { console: [], errors: [], failed: [], refused: [] };
     for (const refusal of this.host.takeRefused()) if (!events.refused.some(entry => entry.url === refusal.url)) events.refused.push(refusal);
     return events;
+  }
+
+  private notePointerLock(locked: boolean): void {
+    if (locked === this.pointerLocked) return;
+    this.pointerLocked = locked;
+    if (this.pointerChanges.length === 6) this.pointerChanges.shift();
+    this.pointerChanges.push(locked);
+  }
+
+  async takePointerLockChanges(signal?: AbortSignal): Promise<boolean[]> {
+    // A removed lock target can disappear without an event from the shim.
+    if (this.open) {
+      const result = await this.evaluate('Boolean(document.pointerLockElement)', 2000, signal).catch(() => undefined);
+      if (typeof result?.value === 'boolean') this.notePointerLock(result.value);
+    }
+    signal?.throwIfAborted();
+    return this.pointerChanges.splice(0);
   }
 
   /** Opens `url` at `viewport` and waits for it to load and settle; returns a navigation error, if any. */
@@ -325,6 +366,32 @@ export class PageSession {
     await this.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', 2000).catch(() => undefined);
   }
 
+  /** Wait for a top-level document load already in progress, including the time before it commits. */
+  async waitForPageLoad(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    if (!this.mainLoading) return true;
+    const waiting = AbortSignal.timeout(loadTimeoutMs);
+    const loaded = await new Promise<boolean>((resolve, reject) => {
+      const done = (loaded: boolean) => {
+        remove();
+        waiting.removeEventListener('abort', timeout);
+        signal?.removeEventListener('abort', abort);
+        if (signal?.aborted) reject(signal.reason);
+        else resolve(loaded);
+      };
+      const timeout = () => done(false);
+      const abort = () => done(false);
+      const remove = this.cdp!.on('Page.frameStoppedLoading', (params, sessionId) => {
+        if (sessionId === this.page && params.frameId === this.mainFrame) done(true);
+      });
+      waiting.addEventListener('abort', timeout, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+    if (loaded) await this.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', 2000, signal).catch(() => undefined);
+    signal?.throwIfAborted();
+    return loaded;
+  }
+
   private async evaluate(expression: string, timeoutMs: number, signal?: AbortSignal): Promise<{ value?: unknown; error?: string }> {
     const result = await this.cdp!.send<{ result?: { value?: unknown; type?: string; description?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>('Runtime.evaluate',
       { expression, awaitPromise: true, returnByValue: true, userGesture: true }, this.page, timeoutMs, signal);
@@ -333,15 +400,16 @@ export class PageSession {
   }
 
   /** Runs `script`, the body of an async function, with the input helpers; its return value comes back as JSON. */
-  async run(script: string, timeoutMs: number, signal?: AbortSignal): Promise<ScriptResult> {
+  async run(script: string, timeoutMs: number, signal?: AbortSignal, input?: InputObserver): Promise<ScriptResult> {
     if (!this.open) throw new Error('no page is open');
     if (signal?.aborted) return { cancelled: true };
     if (this.active) throw new Error('a page script is already running');
     const id = randomUUID(), cancel = new AbortController();
     const running = signal ? AbortSignal.any([cancel.signal, signal]) : cancel.signal;
-    const active = { id, cancel, controls: new PageControls(this.cdp!, this.page!, this.cursor, running), queue: Promise.resolve() };
+    const active = { id, cancel, controls: new PageControls(this.cdp!, this.page!, this.cursor, running, input), queue: Promise.resolve() };
     this.active = active;
-    const before = this.url;
+    const before = this.navigationVersion;
+    let interrupted = false;
     let outcome: { value?: unknown; error?: string };
     try { outcome = await this.evaluate(`(async () => {const __teapilotRun = ${JSON.stringify(id)};${helperSource}\nreturn await (async () => {\n${script}\n})();\n})()`, timeoutMs, running); }
     catch (error) {
@@ -349,6 +417,7 @@ export class PageSession {
       if (error instanceof CdpTimeout) return { timedOut: true };
       const message = error instanceof Error ? error.message : String(error);
       if (!/context was destroyed|navigated|Cannot find context/i.test(message)) throw error;
+      interrupted = true;
       outcome = {};
     } finally {
       cancel.abort();
@@ -359,9 +428,8 @@ export class PageSession {
     if (signal?.aborted) return { cancelled: true };
     if (outcome.error) outcome.error = scriptLines(outcome.error);
     // A script that follows a link or submits a form takes the page with it.
-    if (this.url !== before || /context was destroyed|navigated/i.test(outcome.error ?? '')) {
-      const finished = new Promise<void>(resolve => { this.loaded = resolve; setTimeout(resolve, loadTimeoutMs); });
-      await finished; this.loaded = undefined;
+    if (this.navigationVersion !== before || interrupted) {
+      await this.waitForPageLoad(signal);
       await this.settle();
       return { navigated: this.url };
     }
@@ -393,18 +461,19 @@ export class PageSession {
   }
 
   /** A PNG of the viewport, or of the whole page up to fullPageLimit pixels tall. */
-  async screenshot(full = false): Promise<{ png: Buffer; height: number; cut?: number }> {
+  async screenshot(full = false, signal?: AbortSignal): Promise<{ png: Buffer; height: number; cut?: number; offset?: Point }> {
     if (!this.open) throw new Error('no page is open');
     if (!full) {
-      const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png' }, signal);
       return { png: Buffer.from(data, 'base64'), height: this.viewport.height };
     }
-    const metrics = await this.pageCommand<{ cssContentSize: { width: number; height: number } }>('Page.getLayoutMetrics');
+    const metrics = await this.pageCommand<{ cssContentSize: { width: number; height: number }; cssLayoutViewport?: { pageX: number; pageY: number } }>('Page.getLayoutMetrics', {}, signal);
     // A mobile page without a viewport tag lays out wider than the screen, so the content's own width is taken.
     const width = Math.min(2560, Math.max(this.viewport.width, Math.ceil(metrics.cssContentSize.width)));
     const total = Math.ceil(metrics.cssContentSize.height), height = Math.max(this.viewport.height, Math.min(total, fullPageLimit));
-    const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height, scale: 1 } });
-    return { png: Buffer.from(data, 'base64'), height, ...total > height ? { cut: total } : {} };
+    const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height, scale: 1 } }, signal);
+    const offset = metrics.cssLayoutViewport && { x: metrics.cssLayoutViewport.pageX, y: metrics.cssLayoutViewport.pageY };
+    return { png: Buffer.from(data, 'base64'), height, offset, ...total > height ? { cut: total } : {} };
   }
 
   /** The page as an accessibility tree, compact: what a reader or a model without vision gets of it. */

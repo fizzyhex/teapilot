@@ -1,15 +1,19 @@
-import { afterAll, afterEach, expect, it } from 'vitest';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, request, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { ExecutionPolicy } from '../src/execution/policy.js';
+import { gitBash } from '../src/execution/shell.js';
 import { canvasLibrary, encode } from '../src/discord/images.js';
 import { closePage, closePages, pageTools, previewOpenPage } from '../src/agents/page.js';
 import { pickTip } from '../src/agents/tips.js';
+import { sessionTools } from '../src/agents/tools.js';
 import { findAgentBrowser, type Runner } from '../src/web/agent-browser.js';
 import { isPublicAddress } from '../src/web/policy.js';
 import { Cdp, CdpTimeout } from '../src/web/page/cdp.js';
@@ -188,6 +192,92 @@ it('tips about page_view after a page is written, once page tools are there', ()
 const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
 const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 
+async function viewPixel(png: Buffer, x: number, y: number): Promise<number[]> {
+  const { createCanvas, loadImage } = await canvasLibrary();
+  const context = createCanvas(1, 1).getContext('2d');
+  context.drawImage(await loadImage(png), -x, -y);
+  return [...context.getImageData(0, 0, 1, 1).data];
+}
+
+it.skipIf(!bin)('saves selected views and a rerunnable renderer while capturing the first click and three seconds of input', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><meta name="viewport" content="width=device-width">
+<style>html { background: #fff }</style><script>
+let clicks = 0;
+addEventListener('click', () => {
+  if (++clicks === 1) setTimeout(() => document.documentElement.style.background = '#0000ff', 80);
+  else document.documentElement.style.background = '#008000';
+});
+</script>`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true, scratch });
+  const capture = vi.spyOn(PageSession.prototype, 'screenshot');
+  cleanups.push(async () => { capture.mockRestore(); });
+  const idle = await view!.execute('idle', { path: '.', viewport: '320x200' });
+  expect(idle.content).toHaveLength(1);
+  const skipped = await act!.execute('skip', { observe: 'none', presentation: 'contact-sheet', screenshot: true, script: 'return 42' });
+  expect(skipped.content).toEqual([expect.objectContaining({ text: 'script returned: 42' })]);
+  expect(capture).not.toHaveBeenCalled();
+  const opened = await view!.execute('open', { path: '.', viewport: '320x200', observe: 'file' });
+  expect(opened.content).toEqual([expect.objectContaining({ text: expect.stringContaining('/default.png') })]);
+  const result = await act!.execute('present', {
+    script: 'await click({x: 40, y: 50}); await sleep(1500); await click({x: 80, y: 80}); return clicks;',
+    observe: 'inline',
+    presentation: ['before_vs_after', 'diff', 'contact-sheet', 'default'],
+    save: 'raw.png',
+  });
+  expect(result.content).toHaveLength(1);
+  const report = result.content[0];
+  expect(report).toMatchObject({ type: 'text', text: expect.stringContaining('script returned: 2') });
+  const output = report?.type === 'text' ? report.text : '';
+  expect(output).toContain('diff (100% changed, marked red)');
+  const folder = /node '(\.tmp-scratchpad\/views-[\w-]+)\/render\.mjs'/.exec(output)?.[1];
+  expect(folder).toBeDefined();
+  const dir = join(f.cwd, folder!);
+  const [comparison, diff, contact, still, raw] = await Promise.all([
+    ...['before_vs_after', 'diff', 'contact-sheet', 'default'].map(name => readFile(join(dir, `${name}.png`))),
+    readFile(join(f.cwd, 'raw.png')),
+  ]);
+  expect(await viewPixel(comparison!, 10, 100)).toEqual([255, 255, 255, 255]);
+  expect(await viewPixel(comparison!, 330, 100)).toEqual([0, 0, 255, 255]);
+  expect(await viewPixel(comparison!, 360, 74)).toEqual([255, 218, 84, 255]);
+  expect(await viewPixel(diff!, 10, 100)).toEqual([230, 30, 60, 255]);
+  expect(await viewPixel(contact!, 330, 100)).toEqual([0, 0, 255, 255]);
+  expect(await viewPixel(contact!, 10, 548)).toEqual([0, 128, 0, 255]);
+  expect(await viewPixel(still!, 80, 80)).toEqual([255, 218, 84, 255]);
+  expect(await viewPixel(raw!, 80, 80)).toEqual([0, 128, 0, 255]);
+  execFileSync(process.execPath, [join(dir, 'render.mjs')], { cwd: f.cwd });
+  expect(await readFile(join(dir, 'diff.png'))).toEqual(diff);
+});
+
+it.skipIf(!bin)('captures a loaded destination when the first click navigates', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  const server = createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><meta name="viewport" content="width=device-width"><style>html { background: #120da0 }</style>');
+    }, 500);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => new Promise(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><meta name="viewport" content="width=device-width"><a href="http://public.test:${port}/next">next</a>`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true, scratch, address: testPolicy(port) });
+  await view!.execute('open', { path: '.', viewport: '320x200' });
+  const result = await act!.execute('navigate', { script: "await click('a')", observe: 'inline', presentation: 'before_vs_after' });
+  expect(result.details).toMatchObject({ url: `http://public.test:${port}/next` });
+  const report = result.content[0];
+  const path = report?.type === 'text' && /(\.tmp-scratchpad\/views-[\w-]+\/before_vs_after\.png)/.exec(report.text)?.[1];
+  expect(path).toBeTruthy();
+  expect(await viewPixel(await readFile(join(f.cwd, path as string)), 330, 100)).toEqual([18, 13, 160, 255]);
+  const image = result.content[1];
+  expect(image?.type).toBe('image');
+  if (image?.type === 'image') expect(await viewPixel(Buffer.from(image.data, 'base64'), 330, 100)).toEqual([18, 13, 160, 255]);
+});
+
 it.skipIf(!bin)('refreshes a canvas screenshot in place and reports the scale for trusted clicks', { timeout: 120_000 }, async () => {
   const f = await fixture(); cleanups.push(closePages, f.cleanup);
   await writeFile(join(f.cwd, 'index.html'), `<!doctype html><title>canvas menu</title>
@@ -211,21 +301,27 @@ canvas.addEventListener('click', event => {
   const frames: Buffer[] = [];
   const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true, viewer: 'alice', onFrame: frame => frames.push(frame) });
   await view!.execute('1', { path: '.' });
+  const reopened = await view!.execute('reopen', { path: '.', observe: 'inline' });
+  expect(reopened.content[0]).toMatchObject({ text: expect.not.stringContaining('since your last look') });
+  expect(reopened.content[1]).toMatchObject({ type: 'image' });
+  const compared = await view!.execute('compare', { path: '.', diff: true });
+  expect(compared.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
   const before = await previewOpenPage(f.cwd, 'alice', false);
   expect(before?.length).toBeGreaterThan(0);
   expect(await previewOpenPage(f.cwd, 'bob', false)).toBeUndefined();
   expect(frames).toHaveLength(0);
-  const initial = await act!.execute('2', {});
+  const initial = await act!.execute('2', { observe: 'inline' });
   expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels for a 1280×800 css viewport') });
   expect(initial.content[1]).toMatchObject({ type: 'image' });
   const missing = await act!.execute('3', { script: "await click('text=Done')", screenshot: false });
   expect(missing.details).toMatchObject({ outcome: { failed: true } });
-  const click = await act!.execute('4', { script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
+  const click = await act!.execute('4', { observe: 'inline', script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
   expect(click.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
+  expect(click.content[0]).toMatchObject({ text: expect.not.stringContaining('since your last look') });
   const current = await previewOpenPage(f.cwd, 'operator', true);
   expect(current).toEqual(frames.at(-1));
   expect(current).not.toEqual(before);
-  const refreshed = await act!.execute('5', {});
+  const refreshed = await act!.execute('5', { diff: true });
   expect(refreshed.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
   const scrolled = await act!.execute('6', { script: 'await wheel(120, {x: 640, y: 400}); return await waitFor(() => window.wheelEvent)', screenshot: false });
   expect(scrolled.content[0]).toMatchObject({ text: expect.stringContaining('script returned: [\n 120,\n 640,\n 400\n]') });
@@ -278,8 +374,134 @@ window.lateScript = true;`;
   const later = await act!.execute('9', { script: 'return JSON.stringify(window.inputs.slice(-4))' });
   expect(textOf(later)).toContain('[["keydown","w",0,true],["keydown","a",0,true],["keyup","a",0,true],["keyup","w",0,true]]');
 
+  const relative = await act!.execute('relative', { script: `
+await move({ x: 100, y: 80 });
+window.cursorEvents = [];
+addEventListener('mousemove', event => window.cursorEvents.push([event.clientX, event.clientY, event.buttons, event.isTrusted]));
+await mouseDown();
+await moveBy(10, 20, { steps: 2 });
+await mouseUp();
+return JSON.stringify(window.cursorEvents);
+` });
+  expect(textOf(relative)).toContain('[[105,90,1,true],[110,100,1,true]]');
+  const next = await act!.execute('relative-next', { script: `
+await moveBy(-7);
+await moveBy(0, -5);
+return JSON.stringify(window.cursorEvents.slice(-2));
+` });
+  expect(textOf(next)).toContain('[[103,100,0,true],[103,95,0,true]]');
+  const invalid = await act!.execute('relative-invalid', { script: 'await moveBy(Infinity, 10)' });
+  expect(invalid.details).toMatchObject({ outcome: { failed: true } });
+
   await closePage(scratch);
   expect(textOf(await act!.execute('10', {}))).toContain('no page is open');
+});
+
+it.skipIf(!bin || !gitBash())('validates saved browser views with a local script', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  const dir = '.tmp-scratchpad/scan';
+  await mkdir(join(f.cwd, dir), { recursive: true });
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><title>visual scan</title>
+<style>body { margin: 0 } canvas { display: block }</style>
+<canvas width="320" height="200"></canvas>
+<script>
+const ctx = document.querySelector('canvas').getContext('2d');
+window.heading = 0;
+window.confirmed = false;
+ctx.fillStyle = '#202020';
+ctx.fillRect(0, 0, 320, 200);
+ctx.fillStyle = '#ff00cc';
+ctx.fillRect(4, 4, 8, 8);
+addEventListener('mousemove', event => {
+  window.heading += event.movementX;
+  if (window.heading >= 60) ctx.fillRect(150, 90, 8, 8);
+});
+addEventListener('keydown', event => {
+  if (event.isTrusted && event.key === 'Enter' && window.heading === 60) window.confirmed = true;
+});
+</script>`);
+  await writeFile(join(f.cwd, dir, 'step.js'), 'await moveBy(20, 0); return window.heading;');
+  const canvas = pathToFileURL(createRequire(import.meta.url).resolve('@napi-rs/canvas')).href;
+  await writeFile(join(f.cwd, dir, 'inspect.mjs'), `
+import { writeFile } from 'node:fs/promises';
+import canvas from ${JSON.stringify(canvas)};
+const { createCanvas, loadImage } = canvas;
+const [operation, ...args] = process.argv.slice(2);
+if (operation === 'measure') {
+  const [path, color, region] = args;
+  const [x, y, width, height] = region.split(',').map(Number);
+  const [r, g, b] = color.match(/../g).map(hex => parseInt(hex, 16));
+  const image = await loadImage(path);
+  const ctx = createCanvas(image.width, image.height).getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  const pixels = ctx.getImageData(x, y, width, height).data;
+  let matches = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    if (pixels[i] === r && pixels[i + 1] === g && pixels[i + 2] === b) matches++;
+  }
+  console.log(JSON.stringify({ matches }));
+} else if (operation === 'sheet') {
+  const [output, ...views] = args;
+  const sheet = createCanvas(320 * views.length, 224);
+  const ctx = sheet.getContext('2d');
+  ctx.font = '14px sans-serif';
+  const labels = [];
+  for (const [index, view] of views.entries()) {
+    const [label, path] = view.split('=');
+    const x = index * 320;
+    ctx.drawImage(await loadImage(path), 0, 0, 320, 200, x, 24, 320, 200);
+    ctx.fillText(label, x + 8, 17);
+    labels.push(label);
+  }
+  await writeFile(output, sheet.toBuffer('image/png'));
+  console.log(JSON.stringify({ labels }));
+}
+`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true, scratch });
+  const tools = sessionTools(policy, { shell: 'host', vision: true, stateDir: f.config.stateDir });
+  const bash = tools.find(tool => tool.name === 'bash')!;
+  const read = tools.find(tool => tool.name === 'read')!;
+  const textOf = (result: { content: Array<{ type: string; text?: string }> }) => result.content.find(part => part.type === 'text')?.text ?? '';
+
+  async function scan(limit: number) {
+    const opened = await view!.execute('open', { path: '.', script: "await $('canvas').requestPointerLock()" });
+    expect(textOf(opened)).toContain('visual scan');
+    expect(textOf(opened)).toMatch(/pointer lock: (?:unlocked → )?locked\. moveBy sends camera input\.$/);
+    const views: string[] = [];
+    for (let step = 1; step <= limit; step++) {
+      const path = `${dir}/step-${step}.png`;
+      const result = await act!.execute('step', { script_path: `${dir}/step.js`, screenshot: false, save: path });
+      expect(result.content).toHaveLength(1);
+      expect(textOf(result)).toContain(`script returned: ${step * 20}`);
+      expect(textOf(result)).toContain(`saved the screenshot as ${path}`);
+      views.push(`step-${step}=${path}`);
+      const measurement = await bash.execute('measure', { command: `node ${dir}/inspect.mjs measure ${path} ff00cc 140,80,32,32` });
+      const { matches } = JSON.parse(textOf(measurement)) as { matches: number };
+      if (matches >= 64) return { status: 'match', views };
+    }
+    return { status: 'no match', views };
+  }
+
+  expect(await scan(2)).toMatchObject({ status: 'no match', views: [expect.any(String), expect.any(String)] });
+  const scanResult = await scan(5);
+  expect(scanResult.status).toBe('match');
+  expect(scanResult.views).toHaveLength(3);
+  const output = `${dir}/sheet.png`;
+  const sheet = await bash.execute('sheet', { command: `node ${dir}/inspect.mjs sheet ${output} ${scanResult.views.join(' ')}` });
+  expect(JSON.parse(textOf(sheet))).toEqual({ labels: ['step-1', 'step-2', 'step-3'] });
+  const image = (await read.execute('read', { path: output })).content.find(part => part.type === 'image');
+  expect(image).toBeDefined();
+  const { createCanvas, loadImage } = await canvasLibrary();
+  const viewSheet = await loadImage(Buffer.from(image!.data, 'base64'));
+  const ctx = createCanvas(viewSheet.width, viewSheet.height).getContext('2d');
+  ctx.drawImage(viewSheet, 0, 0);
+  expect([...ctx.getImageData(150, 114, 1, 1).data]).toEqual([32, 32, 32, 255]);
+  expect([...ctx.getImageData(2 * 320 + 150, 114, 1, 1).data]).toEqual([255, 0, 204, 255]);
+
+  expect(textOf(await act!.execute('check', { script: 'return window.confirmed', screenshot: false }))).toContain('script returned: false');
+  expect(textOf(await act!.execute('confirm', { script: "await press('Enter'); return window.confirmed", screenshot: false }))).toContain('script returned: true');
 });
 
 it.skipIf(!bin)('allows browser scripts to POST to public sites', { timeout: 120_000 }, async () => {
@@ -380,7 +602,7 @@ missing();
   const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: false, scratch, changed: async () => { changed++; } });
   const textOf = (result: { content: Array<{ type: string; text?: string }> }) => result.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
 
-  const viewed = textOf(await view!.execute('1', { path: '.' }));
+  const viewed = textOf(await view!.execute('1', { path: '.', observe: 'inline' }));
   expect(viewed).toContain('"counter"');
   expect(viewed).toMatch(/ReferenceError: missing is not defined/);
   expect(viewed).toContain('[warn] warming up');
@@ -392,12 +614,15 @@ missing();
   const pressed = textOf(await act!.execute('2', { script: "await press('ArrowUp'); await press('Up'); return $('#n').textContent", save: 'shots/after.png' }));
   expect(pressed).toContain('script returned: 2');
   expect(pressed).toContain('saved the screenshot as shots/after.png');
+  expect(pressed).not.toContain('since your last look');
+  await expect(readFile(join(scratch, 'views', 'diff-1.png'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await readFile(join(f.cwd, 'shots/after.png'))).subarray(1, 4).toString()).toBe('PNG');
   expect(changed).toBe(1);
 
-  const clicked = textOf(await act!.execute('3', { script: "await click('#reset'); return $('#n').textContent", screenshot: true }));
+  const clicked = textOf(await act!.execute('3', { script: "await click('#reset'); return $('#n').textContent", diff: true }));
   expect(clicked).toContain('script returned: 0');
   expect(clicked).toMatch(/since your last look: .* changed/);
+  expect(clicked).toContain('.tmp-scratchpad/views/diff-1.png');
   expect(textOf(await act!.execute('4', { script: "await click('#nothing-here')" }))).toMatch(/script threw: Error: no element matches #nothing-here\n.*script line 1/);
 
   expect(textOf(await view!.execute('5', { path: 'nope.html' }))).toContain('no file "nope.html"');
@@ -413,18 +638,31 @@ missing();
   expect(rtc).toContain('refused webrtc server 192.168.1.2: private and local addresses are never reached');
   expect(rtc).toContain('refused webrtc 10.0.0.9: private and local addresses are never reached');
 
-  // Pointer lock is emulated, so a mouse-look page never confines the real cursor; look() sends its relative movement.
+  // Relative input follows the emulated pointer lock and reports each change in the tool text.
   await writeFile(join(f.cwd, 'look.html'), `<canvas id="c" style="width:100vw;height:100vh"></canvas><script>
 window.turned = 0; c.onclick = () => c.requestPointerLock();
-addEventListener('mousemove', event => { if (document.pointerLockElement === c) turned += event.movementX; });
+addEventListener('mousemove', event => {
+  if (document.pointerLockElement === c) turned += event.movementX;
+  else window.cursor = [event.clientX, event.clientY];
+});
 </script>`);
   await view!.execute('10', { path: 'look.html' });
-  expect(textOf(await act!.execute('11', { script: "await click(); await look(90, 10); const locked = document.pointerLockElement?.id; await press('Escape'); await look(40); return [locked, turned, document.pointerLockElement]", screenshot: false })))
-    .toContain('script returned: [\n "c",\n 90,\n null\n]');
+  const locked = await act!.execute('11', { script: 'await click(); await moveBy(90, 10); return turned;', screenshot: false });
+  expect(textOf(locked)).toBe('script returned: 90\npointer lock: locked. moveBy sends camera input.');
+  expect(locked.details).toMatchObject({ pointerLocked: true });
+  const steady = await act!.execute('still-locked', { script: 'await look(10); return turned;', screenshot: false });
+  expect(textOf(steady)).toBe('script returned: 100');
+  const unlocked = await act!.execute('unlock', { script: "await press('Escape'); await moveBy(40, 5); return JSON.stringify([turned, window.cursor]);", screenshot: false });
+  expect(textOf(unlocked)).toBe('script returned: [100,[680,405]]\npointer lock: unlocked. moveBy moves the cursor.');
+  expect(unlocked.details).toMatchObject({ pointerLocked: false });
+  const both = await act!.execute('both', { script: "await click(); await press('Escape');", screenshot: false });
+  expect(textOf(both)).toBe('script finished.\npointer lock: locked → unlocked. moveBy moves the cursor.');
 
+  await act!.execute('relock', { script: 'await click();', screenshot: false });
+  const reopened = await view!.execute('12', { path: '.' });
+  expect(textOf(reopened)).toMatch(/pointer lock: unlocked\. moveBy moves the cursor\.$/);
   if (!ffmpeg) return;
   // A recording that shows the counter change is animated; a page that never changes would make a still picture.
-  await view!.execute('12', { path: '.' });
   const recorded = textOf(await act!.execute('8', { script: "for (let i = 0; i < 3; i++) { await press('ArrowUp'); await sleep(100); }", save: 'clips/count.webp' }));
   expect(recorded).toContain('saved the recording as clips/count.webp');
   const webp = await readFile(join(f.cwd, 'clips/count.webp'));

@@ -63,6 +63,19 @@ it('guards permissions even when a tool is selected directly', async () => {
   await expect(policy.wrap(createReadTool(f.cwd)).execute('1', { path: 'README.md' })).rejects.toThrow('Missing repository.read');
 });
 
+it('points workspace reads of shell temp files back to the workspace', async () => {
+  const f = await setup();
+  f.config.policy.permissions = ['inference'];
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  await mkdir(scratch);
+  await writeFile(join(scratch, 'result.txt'), 'command output');
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const read = policy.wrap(createReadTool(f.cwd));
+  await expect(read.execute('outside', { path: '/tmp/result.txt' })).rejects.toThrow('save command output to a workspace-relative path');
+  const result = await read.execute('inside', { path: '.tmp-scratchpad/result.txt' });
+  expect(result.content).toContainEqual({ type: 'text', text: 'command output' });
+});
+
 it('never treats arbitrary shell syntax as read-only inspection', () => {
   expect(automaticCommand('git status --short', [])).toBe(true);
   for (const command of ['git status --short; rm -rf /', 'git -c alias.x=!evil x', 'git diff', 'npm test', 'echo $(secret)', 'git status --short\nwhoami', 'git status --short && echo yes']) expect(automaticCommand(command, [])).toBe(false);

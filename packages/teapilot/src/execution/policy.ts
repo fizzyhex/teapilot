@@ -138,6 +138,9 @@ export class ExecutionPolicy {
         const sandboxed = shell && this.own;
         // The scratchpad and a workspace are the agent's own: they need no repository permission, and replacing a file there asks nobody.
         const own = sandboxed || (!shell && typeof args.path === 'string' && Boolean(args.path) && this.owns(args.path));
+        if (tool.name === 'read' && this.own && !own && typeof args.path === 'string' && args.path) {
+          throw new PolicyDenied('read needs a file inside the workspace. save command output to a workspace-relative path, such as .tmp-scratchpad/result.png, then read it there.');
+        }
         if (!own && !this.config.policy.permissions.includes(permission)) throw new PolicyDenied(`Missing ${permission} permission`);
         if (sandboxed) {
           // The sandbox asks about each network host itself; nothing else here needs a person.

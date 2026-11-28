@@ -23,11 +23,38 @@ export interface TipCall {
   pressure: boolean;
   /** The files are in a workspace that is a git repository (workspace/git.ts). */
   repository?: boolean;
+  page?: PageTipActivity;
 }
 export interface Tip { name: string; content: string; when: (call: TipCall) => boolean }
 
+interface PageTipActivity {
+  lookStreak: number;
+  lookedAround: boolean;
+  submissions: number;
+  submitted: boolean;
+}
+
+const repeatedPageActions = 3;
+export const emptyPageTipActivity: Readonly<PageTipActivity> = { lookStreak: 0, lookedAround: false, submissions: 0, submitted: false };
+
+export function nextPageTipActivity(previous: PageTipActivity, tool: string, args: { script?: unknown; save?: unknown }, succeeded: boolean, pointerLocked = false): PageTipActivity {
+  if (tool === 'page_view') return emptyPageTipActivity;
+  if (tool === 'bash') return { ...previous, lookStreak: 0, submitted: false };
+  if (tool !== 'page_act') return previous;
+  const script = succeeded && typeof args.script === 'string' ? args.script : '';
+  const lookStreak = pointerLocked && !args.save && /\b(?:moveBy|look)\s*\(/.test(script) ? previous.lookStreak + 1 : 0;
+  const submitted = /\b(?:type|fill)\s*\(/.test(script) && /\bpress\s*\(\s*(['"`])(?:enter|return)\1/i.test(script);
+  return {
+    lookStreak,
+    lookedAround: previous.lookedAround || lookStreak >= repeatedPageActions,
+    submissions: previous.submissions + Number(submitted),
+    submitted,
+  };
+}
+
 const extension = (path: string | undefined) => /\.([a-z0-9]+)$/i.exec(path ?? '')?.[1]?.toLowerCase();
 const changes = (call: TipCall) => call.succeeded && (call.tool === 'write' || call.tool === 'edit');
+const canScriptLocally = (call: TipCall) => call.tools.has('bash') && call.tools.has('write');
 const images = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
 /** A shell call that runs Blender (blender, blender.exe, or a quoted path ending in either). */
 const runsBlender = (call: TipCall) => call.tool === 'bash' && call.succeeded && /(^|[\s/\\"'])blender(\.exe)?["']?(\s|$)/i.test(call.command ?? '');
@@ -42,6 +69,20 @@ export const TIPS: readonly Tip[] = [
   {
     name: 'checkPage', content: '`page_view` shows the page in a real browser, with its errors; `page_act` runs js in it with real input. look before saying it works.',
     when: call => changes(call) && ['html', 'htm', 'css'].includes(extension(call.path) ?? '') && call.tools.has('page_view'),
+  },
+  {
+    name: 'checkPageViews', content: 'save small steps with `page_act.save` and script a cue check or contact sheet. use a fixed landmark or place a temporary marker and remove it afterward.',
+    when: call => call.tool === 'page_act' && call.succeeded && (call.page?.lookStreak ?? 0) >= repeatedPageActions && canScriptLocally(call),
+  },
+  {
+    name: 'checkPageSubmissions', content: 'script repeated inputs and check the app’s reply or state after each submission. batch once one works and stop on unexpected feedback.',
+    when: call => call.tool === 'page_act' && call.succeeded && call.page?.submitted === true
+      && call.page.submissions >= repeatedPageActions && call.tools.has('write'),
+  },
+  {
+    name: 'previewPageChanges', content: 'if the layout is hard to inspect, generate a small offline preview and live commands from the same plan, then check the preview before applying and verify the live result.',
+    when: call => call.tool === 'page_act' && call.succeeded && call.page?.submitted === true
+      && call.page.lookedAround && canScriptLocally(call),
   },
   {
     name: 'checkModel', content: 'blender is z-up. models get missed from one angle: render small labelled views (front, side, back, top, below) into one contact sheet and read it before calling the work done.',

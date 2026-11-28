@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { Message } from '@earendil-works/pi-ai';
-import { pickTip, shownTips, tipText, TIPS, type TipCall } from '../src/agents/tips.js';
+import { emptyPageTipActivity, nextPageTipActivity, pickTip, shownTips, tipText, TIPS, type TipCall } from '../src/agents/tips.js';
 
 const call = (fields: Partial<TipCall>): TipCall => ({ tool: 'write', succeeded: true, scratch: false, tools: new Set(['write', 'edit', 'request_capabilities', 'delegate_task']), pressure: false, ...fields });
 const pick = (fields: Partial<TipCall>, shown: string[] = []) => pickTip(call(fields), text => TIPS.filter(tip => shown.includes(tip.name)).map(tipText).includes(text))?.name;
@@ -30,6 +30,65 @@ it('asks for a multi-angle check once blender runs', () => {
   expect(pick({ tool: 'bash', command: 'blender -b --python scene.py', succeeded: false })).toBeUndefined();
   expect(pick({ tool: 'bash', command: 'ls ~/blender-notes && cat blender_tips.md' })).toBeUndefined();
   expect(pick({ tool: 'bash', command: 'blender -b --python scene.py' }, ['checkModel'])).toBeUndefined();
+});
+
+it('suggests a local visual check after three mouse-look actions', () => {
+  const tools = new Set(['bash', 'write', 'page_act']);
+  const pageAct = { tool: 'page_act', tools };
+  const page = { ...emptyPageTipActivity, lookStreak: 3, lookedAround: true };
+  expect(pick({ ...pageAct, page: { ...page, lookStreak: 2 } })).toBeUndefined();
+  expect(pick({ ...pageAct, page })).toBe('checkPageViews');
+  expect(pick({ ...pageAct, page }, ['checkPageViews'])).toBeUndefined();
+  for (const missing of ['bash', 'write']) {
+    expect(pick({ ...pageAct, page, tools: new Set([...tools].filter(tool => tool !== missing)) })).toBeUndefined();
+  }
+});
+
+it('tracks inline camera actions and resets when the agent switches approaches', () => {
+  const motion = { script: 'await moveBy(30, 0)' };
+  let page = emptyPageTipActivity;
+  for (const dx of [30, 60, -90]) {
+    page = nextPageTipActivity(page, 'page_act', { script: `await moveBy(${dx}, 0)` }, true, true);
+  }
+  expect(page).toMatchObject({ lookStreak: 3, lookedAround: true });
+  expect(nextPageTipActivity(page, 'read', {}, true)).toBe(page);
+  for (const args of [{ ...motion, save: 'view.png' }, { script: 'await click()' }, {}]) {
+    expect(nextPageTipActivity(page, 'page_act', args, true, true).lookStreak).toBe(0);
+  }
+  expect(nextPageTipActivity(page, 'page_act', motion, true, false).lookStreak).toBe(0);
+  expect(nextPageTipActivity(page, 'page_act', motion, false, true).lookStreak).toBe(0);
+  expect(nextPageTipActivity(page, 'page_view', motion, true)).toBe(emptyPageTipActivity);
+  expect(nextPageTipActivity(page, 'bash', {}, true).lookStreak).toBe(0);
+});
+
+it('suggests checking repeated submissions even when browser actions intervene', () => {
+  const tools = new Set(['write', 'page_act']);
+  const submit = { script: "await type('a command'); await press('Enter')" };
+  let page = emptyPageTipActivity;
+  for (const [index, script] of [submit.script, 'await fill("#input", "another command"); await press("Return")', submit.script].entries()) {
+    page = nextPageTipActivity(page, 'page_act', { script }, true);
+    expect(pick({ tool: 'page_act', tools, page })).toBe(index === 2 ? 'checkPageSubmissions' : undefined);
+    page = nextPageTipActivity(page, 'page_act', { script: 'await click()' }, true);
+    expect(pick({ tool: 'page_act', tools, page })).toBeUndefined();
+  }
+  expect(nextPageTipActivity(page, 'page_act', submit, false).submissions).toBe(3);
+  expect(nextPageTipActivity(page, 'page_view', {}, true).submissions).toBe(0);
+});
+
+it('suggests an offline preview when submissions follow repeated camera movement', () => {
+  const tools = new Set(['bash', 'write', 'page_act']);
+  const submit = { script: "await type('edit layout'); await press('Enter')" };
+  const pageAct = { tool: 'page_act', tools };
+  const ordinary = nextPageTipActivity(emptyPageTipActivity, 'page_act', submit, true);
+  expect(pick({ ...pageAct, page: ordinary })).toBeUndefined();
+  let page = emptyPageTipActivity;
+  for (const dx of [20, 40, 60]) {
+    page = nextPageTipActivity(page, 'page_act', { script: `await moveBy(${dx}, 0)` }, true, true);
+  }
+  page = nextPageTipActivity(page, 'page_act', submit, true);
+  expect(pick({ ...pageAct, page })).toBe('previewPageChanges');
+  expect(pick({ ...pageAct, page }, ['previewPageChanges'])).toBeUndefined();
+  expect(pick({ ...pageAct, page, tools: new Set(['write', 'page_act']) })).toBeUndefined();
 });
 
 it('suggests aiming a camera when its angles are set by hand', () => {

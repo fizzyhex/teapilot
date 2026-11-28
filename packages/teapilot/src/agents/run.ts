@@ -26,7 +26,7 @@ import { carryOver, fitHistory, fitRecentResults, supersedePlayCalls, supersedeR
 import { pastedEmoji, play, type PlayContext } from './play.js';
 import { workspace, type ConversationWorkspace } from './workspace.js';
 import { captureResult, fixtureTool, scratchPrompt, scratchTouched } from './scratchpad.js';
-import { pickTip, shownTips, tipText } from './tips.js';
+import { emptyPageTipActivity, nextPageTipActivity, pickTip, shownTips, tipText } from './tips.js';
 import { inventory, purposeGuideline, purposeOf, sessionTools, toolGuidelines, withoutPurpose, withPurpose } from './tools.js';
 import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
 import { gitAuthor, hasRepository } from '../workspace/git.js';
@@ -35,7 +35,7 @@ import { savedLine, Scratch, secretsOf, type Saved } from '../workspace/scratch.
 import { instructor, type TaskActor, type TaskStore } from '../workspace/task.js';
 import { taskTools } from './task.js';
 import { planningTools } from './planning.js';
-import { pageTools } from './page.js';
+import { pageObservationGuidance, pageTools } from './page.js';
 import { locateAgentBrowser } from '../web/agent-browser.js';
 import type { WebController } from '../web/controller.js';
 import type { SkillCatalog } from '../workspace/skills.js';
@@ -310,7 +310,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     // A browser for the pages the session's files make, served from the same root its file tools work in.
     const pagePolicy = ownFiles ? ownPolicy : repository ? policy : undefined;
     const browser = pagePolicy && model.toolCalling && !input.side ? await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin) : undefined;
-    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, tabKey: input.junior ? input.scratch : input.browserKey, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc, viewer: input.access?.senderId, onFrame: input.junior ? undefined : input.onPageFrame }));
+    if (pagePolicy && browser) {
+      setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, tabKey: input.junior ? input.scratch : input.browserKey, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc, viewer: input.access?.senderId, onFrame: input.junior ? undefined : input.onPageFrame }));
+      setup.systemPrompt += '\n' + pageObservationGuidance;
+    }
     if (scratch && model.toolCalling) setup.systemPrompt += '\n' + scratchPrompt(scratch, ownFiles && workspaceFolder !== undefined && within(workspaceFolder, scratch.folder));
     if (config.test?.fixture && model.toolCalling) setup.tools.push(fixtureTool(config.test.fixture, () => telemetry.event('fixture_invocation', { tool: config.test!.fixture!.name, attempt: input.attempt ?? 0 })));
     if (task && model.toolCalling && !input.side && !input.casual) setup.tools.push(...taskTools(task, actor));
@@ -598,6 +601,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   // Tips in what the model was last sent, those given since, and whether that context is close to compaction (agents/tips.ts).
   const tipping = config.tips?.enabled !== false;
   let tipsShown = new Set<string>(), nearCompaction = false;
+  let pageTipActivity = emptyPageTipActivity;
   // A tip is reported after its call's own line, so progress trails show it under the call it answers.
   const tipFor = new Map<string, string>();
   let planRepair = false;
@@ -852,11 +856,16 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       else if (toolCall.name === 'delegate_task' && typeof (result.details as { junior?: unknown } | undefined)?.junior === 'string') toolDetails.set(toolCall.id, { to: (result.details as { junior: string }).junior });
       const note = paging ?? evidence.warning ?? continueNote;
       const written = args as { content?: unknown; edits?: Array<{ newText?: unknown }> };
+      if (tipping) {
+        const { pointerLocked } = (result.details ?? {}) as { pointerLocked?: boolean };
+        pageTipActivity = nextPageTipActivity(pageTipActivity, toolCall.name, args as { script?: unknown; save?: unknown }, !isError, pointerLocked);
+      }
       const tip = tipping ? pickTip({
         tool: toolCall.name, path: data.path, command: typeof data.command === 'string' ? data.command : undefined, succeeded: !isError, scratch: Boolean(data.path && activePathPolicy().inScratch(data.path)), pressure: nearCompaction,
         content: typeof written.content === 'string' ? written.content : Array.isArray(written.edits) ? written.edits.map(edit => String(edit?.newText ?? '')).join('\n') : undefined,
         tools: new Set((sent.tools ?? []).map(tool => tool.name)),
         repository: ownFiles && workspaceFolder !== undefined && hasRepository(workspaceFolder),
+        page: pageTipActivity,
       }, text => tipsShown.has(text)) : undefined;
       if (tip) { tipsShown.add(tipText(tip)); tipFor.set(toolCall.id, tip.name); }
       // One warning per window as it runs low. Checkpointing orchestrators hand off through checkpoint notices instead;

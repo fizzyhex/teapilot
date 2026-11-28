@@ -105,6 +105,7 @@ const click = (target, options = {}) => {
 };
 const drag = (from, to, options = {}) => __call('drag', { from: __point(from), to: __point(to), ...options });
 const move = (target, options = {}) => __call('move', { ...__point(target), ...options });
+const moveBy = (dx, dy = 0, options = {}) => __call('moveBy', { ...options, x: dx, y: dy });
 const mouseDown = (button = 'left') => __call('mouseDown', { button });
 const mouseUp = (button = 'left') => __call('mouseUp', { button });
 const wheel = (dy, target) => __call('wheel', { ...__point(target), dy });
@@ -126,17 +127,7 @@ const fill = async (target, text) => {
   if (value) await __call('insertText', { text: value });
   else await press('Backspace');
 };
-// Relative mouse movement, as a pointer-locked page (a first-person camera) reads it: movementX/Y, a frame per step.
-const look = async (dx, dy = 0, options = {}) => {
-  const steps = Math.max(1, Math.min(120, options.steps ?? Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 25)));
-  let sentX = 0, sentY = 0;
-  for (let step = 1; step <= steps; step++) {
-    const movementX = Math.round(dx * step / steps) - sentX, movementY = Math.round(dy * step / steps) - sentY;
-    sentX += movementX; sentY += movementY;
-    await __call('look', { movementX, movementY, buttons: options.buttons });
-    if (step < steps) await new Promise(resolve => requestAnimationFrame(resolve));
-  }
-};
+const look = moveBy;
 const waitFor = async (check, timeout = 5000) => {
   const until = Date.now() + timeout;
   for (;;) {
@@ -150,9 +141,11 @@ const waitFor = async (check, timeout = 5000) => {
 
 /** Relative motion for the emulated pointer lock, which leaves the operating system cursor alone. */
 export const relativeMotion = String.raw`({ movementX, movementY, buttons }) => {
+  const target = document.pointerLockElement;
+  if (!target) return false;
   const clientX = innerWidth / 2, clientY = innerHeight / 2;
-  const target = document.pointerLockElement ?? document.elementFromPoint(clientX, clientY) ?? document.body;
   const init = { bubbles: true, composed: true, cancelable: true, movementX, movementY, clientX, clientY, buttons };
   target.dispatchEvent(new PointerEvent('pointermove', { ...init, pointerType: 'mouse', isPrimary: true }));
   target.dispatchEvent(new MouseEvent('mousemove', init));
+  return true;
 }`;

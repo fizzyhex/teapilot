@@ -2,7 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Cdp } from './cdp.js';
 import { keyEvent, modifierBits, relativeMotion } from './input.js';
 
-type Point = { x: number; y: number };
+export type Point = { x: number; y: number };
+export interface InputObserver {
+  mouse?: (point: Point) => void;
+  beforeClick?: () => Promise<void>;
+  afterClick?: () => Promise<void>;
+}
+type Evaluation = { result?: { value?: unknown } };
 const buttonBits = { left: 1, right: 2, middle: 4 };
 type Button = keyof typeof buttonBits;
 const point = (value: unknown): Point => {
@@ -21,10 +27,10 @@ export class PageControls {
   private readonly keys = new Map<string, string>();
   private readonly buttons = new Set<Button>();
 
-  constructor(private readonly cdp: Cdp, private readonly page: string, private readonly cursor: Point, readonly signal: AbortSignal) {}
+  constructor(private readonly cdp: Cdp, private readonly page: string, private readonly cursor: Point, readonly signal: AbortSignal, private readonly observer?: InputObserver) {}
 
-  private send(method: string, params: Record<string, unknown>, signal = this.signal): Promise<unknown> {
-    return this.cdp.send(method, params, this.page, 15_000, signal);
+  private send<T = unknown>(method: string, params: Record<string, unknown>, signal = this.signal): Promise<T> {
+    return this.cdp.send<T>(method, params, this.page, 15_000, signal);
   }
 
   private mask(): number {
@@ -32,6 +38,7 @@ export class PageControls {
   }
 
   private mouse(type: string, position: Point, modifiers: number, fields: Record<string, unknown> = {}, signal = this.signal): Promise<unknown> {
+    this.observer?.mouse?.({ ...position });
     return this.send('Input.dispatchMouseEvent', { type, ...position, modifiers, button: 'none', buttons: this.mask(), ...fields }, signal);
   }
 
@@ -45,6 +52,28 @@ export class PageControls {
       const pos = { x: from.x + (to.x - from.x) * step / steps, y: from.y + (to.y - from.y) * step / steps };
       Object.assign(this.cursor, pos);
       await this.mouse('mouseMoved', pos, modifiers);
+    }
+  }
+
+  private async moveRelative(offset: Point, steps: number, duration: number, modifiers: number, contextId: number, buttons: unknown): Promise<void> {
+    const started = performance.now();
+    let sentX = 0, sentY = 0;
+    for (let step = 1; step <= steps; step++) {
+      this.signal.throwIfAborted();
+      const wait = started + duration * (step - 1) / steps - performance.now();
+      if (wait > 0) await delay(wait, undefined, { signal: this.signal });
+      const x = Math.round(offset.x * step / steps), y = Math.round(offset.y * step / steps);
+      const event = { movementX: x - sentX, movementY: y - sentY, buttons: buttons ?? this.mask() };
+      const result = await this.send<Evaluation>('Runtime.evaluate', {
+        contextId, expression: `(${relativeMotion})(${JSON.stringify(event)})`,
+      });
+      if (result.result?.value !== true) {
+        const to = point({ x: this.cursor.x + offset.x - sentX, y: this.cursor.y + offset.y - sentY });
+        await this.move(to, steps - step + 1, duration * (steps - step + 1) / steps, modifiers);
+        return;
+      }
+      this.observer?.mouse?.({ ...this.cursor });
+      sentX = x; sentY = y;
     }
   }
 
@@ -74,26 +103,38 @@ export class PageControls {
   async perform(op: string, args: Record<string, unknown>, contextId: number): Promise<void> {
     this.signal.throwIfAborted();
     const modifiers = modifierBits(args.modifiers) | modifierBits([...this.keys.values()]);
-    if (op === 'move' || op === 'drag') {
-      const duration = Number(args.duration ?? 0);
+    if (op === 'move' || op === 'moveBy' || op === 'drag') {
+      const target = op === 'drag' ? point(args.to) : point(args);
+      const locked = op === 'moveBy' && (await this.send<Evaluation>('Runtime.evaluate', { contextId, expression: 'Boolean(document.pointerLockElement)' })).result?.value === true;
+      const defaultSteps = locked ? Math.min(120, Math.max(1, Math.ceil(Math.max(Math.abs(target.x), Math.abs(target.y)) / 25))) : 1;
+      const duration = Number(args.duration ?? (locked ? Number(args.steps ?? defaultSteps) * 16 : 0));
       const steps = op === 'drag' ? Math.max(2, Math.min(60, Number(args.steps ?? 12))) : Number(args.steps ?? Math.max(1, Math.ceil(duration / 16)));
       if (!Number.isFinite(duration) || duration < 0 || duration > 10_000 || !Number.isInteger(steps) || steps < 1 || steps > 1000) {
         throw new Error('move needs 1 to 1000 steps and a duration in milliseconds from 0 to 10000');
       }
-      if (op === 'move') await this.move(point(args), steps, duration, modifiers);
-      else {
-        const to = point(args.to), button = buttonOf(args.button);
+      if (op === 'drag') {
+        const button = buttonOf(args.button);
         await this.move(point(args.from), 1, 0, modifiers);
         await this.mouseButton(true, button, 1, modifiers);
-        await this.move(to, steps, duration, modifiers);
+        await this.move(target, steps, duration, modifiers);
         await this.mouseButton(false, button, 1, modifiers);
+      } else if (locked) {
+        await this.moveRelative(target, steps, duration, modifiers, contextId, args.buttons);
+      } else {
+        const to = op === 'moveBy' ? point({ x: this.cursor.x + target.x, y: this.cursor.y + target.y }) : target;
+        await this.move(to, steps, duration, modifiers);
       }
     } else if (op === 'click') {
       const button = buttonOf(args.button), count = Number(args.count ?? 1);
       await this.move(point(args), 1, 0, modifiers);
-      for (let index = 1; index <= count; index++) {
-        await this.mouseButton(true, button, index, modifiers);
-        await this.mouseButton(false, button, index, modifiers);
+      if (count >= 1) await this.observer?.beforeClick?.();
+      try {
+        for (let index = 1; index <= count; index++) {
+          await this.mouseButton(true, button, index, modifiers);
+          await this.mouseButton(false, button, index, modifiers);
+        }
+      } finally {
+        if (count >= 1) await this.observer?.afterClick?.();
       }
     } else if (op === 'mouseDown' || op === 'mouseUp') {
       await this.mouseButton(op === 'mouseDown', buttonOf(args.button), 1, modifiers);
@@ -101,10 +142,6 @@ export class PageControls {
       const { dy } = args;
       if (typeof dy !== 'number' || !Number.isFinite(dy)) throw new Error('wheel needs a pixel delta');
       await this.mouse('mouseWheel', point(args), modifiers, { deltaX: 0, deltaY: dy });
-    } else if (op === 'look') {
-      const { movementX, movementY } = args;
-      if (typeof movementX !== 'number' || typeof movementY !== 'number') throw new Error('look needs finite mouse deltas');
-      await this.send('Runtime.evaluate', { contextId, expression: `(${relativeMotion})(${JSON.stringify({ movementX, movementY, buttons: args.buttons ?? this.mask() })})` });
     } else if (op === 'press' || op === 'keyDown' || op === 'keyUp') {
       const name = String(args.key), keyModifiers = modifierBits(args.modifiers);
       if (op !== 'keyUp') await this.key(true, name, keyModifiers);
