@@ -185,6 +185,68 @@ it.skipIf(!bin)('allows browser scripts to POST to public sites', { timeout: 120
   expect(session.takeEvents().refused).toEqual([]);
 });
 
+it.skipIf(!bin)('fills and submits a public form through the page tools', { timeout: 120_000 }, async () => {
+  const { server, port } = await upstreamServer();
+  const form = `<!doctype html><title>Example signup</title>
+<style>
+  #agreement { position: absolute; width: 0; height: 0; opacity: 0; }
+  label { display: block; width: 250px; text-align: center; }
+</style>
+<button hidden>Continue with Email</button>
+<button id="open">Continue with Email</button>
+<form hidden>
+  <input name="email" type="email" value="old@example.test" required>
+  <input name="password" type="password" value="old" required>
+  <textarea name="notes">old notes</textarea>
+  <input id="agreement" name="agreement" type="checkbox" required>
+  <label for="agreement">Accept <a href="/terms">the terms</a> today</label>
+  <button>Create Account, please</button>
+</form>
+<output></output>
+<script>
+const form = document.querySelector('form');
+document.querySelector('#open').onclick = () => { form.hidden = false; };
+form.addEventListener('input', event => {
+  if (event.isTrusted) event.target.dataset.edited = 'yes';
+});
+form.onsubmit = async event => {
+  event.preventDefault();
+  const result = await fetch('http://public.test:${port}/register', { method: 'POST', body: new URLSearchParams(new FormData(form)) });
+  document.querySelector('output').textContent = await result.text();
+};
+</script>`;
+  server.removeAllListeners('request');
+  server.on('request', async (req, res) => {
+    res.setHeader('content-type', 'text/plain');
+    res.setHeader('access-control-allow-origin', '*');
+    if (req.method !== 'POST') { res.writeHead(405).end(); return; }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.end(body);
+  });
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  await writeFile(join(f.cwd, 'index.html'), form);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, undefined, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: false, address: testPolicy(port) });
+  expect((await view!.execute('1', { path: '.' })).content[0]).toMatchObject({
+    text: expect.stringContaining('Example signup'),
+  });
+  const result = await act!.execute('2', { script: `
+await click('text=Continue with Email');
+await fill('input[type=email]', 'new@example.test');
+await fill($('input[type=password]'), 'new password!');
+await fill('textarea', '');
+await click($('#agreement'));
+const trusted = $$('input, textarea').every(field => field.dataset.edited === 'yes');
+await click('a:has-text("Create Account, please"), button:has-text("Create Account, please")');
+const output = await waitFor(() => $('output').textContent);
+return { trusted, output };
+` });
+  expect(result.content[0]).toMatchObject({
+    text: expect.stringContaining('script returned: {\n "trusted": true,\n "output": "email=new%40example.test&password=new+password%21&notes=&agreement=on"\n}'),
+  });
+});
+
 it.skipIf(!bin)('views a workspace page, runs scripts with real input and reports what went wrong', { timeout: 120_000 }, async () => {
   const f = await fixture(); cleanups.push(closePages, f.cleanup);
   const scratch = join(f.cwd, '.tmp-scratchpad');

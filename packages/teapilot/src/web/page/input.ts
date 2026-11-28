@@ -32,7 +32,7 @@ export function modifierBits(modifiers: unknown): number {
  * synthetic event, which pages such as games and anything needing a user gesture ignore. They reach the host
  * through a binding and wait for it to finish.
  */
-export const helperSource = `
+export const helperSource = String.raw`
 const __call = (op, args) => new Promise((resolve, reject) => {
   const id = Math.random().toString(36).slice(2);
   const pending = (globalThis.__teapilotPending ??= new Map());
@@ -41,6 +41,31 @@ const __call = (op, args) => new Promise((resolve, reject) => {
 });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const $ = selector => document.querySelector(selector), $$ = selector => [...document.querySelectorAll(selector)];
+const __normalize = text => text.trim().replace(/\s+/g, ' ').toLowerCase();
+const __byText = (selector, text) => {
+  const wanted = __normalize(text);
+  if (!wanted) throw new Error('text selector needs text');
+  const matches = $$(selector).filter(element => element.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+    .map(element => ({ element, text: __normalize(element.innerText ?? element.textContent ?? '') }));
+  return (matches.find(match => match.text === wanted) ?? matches.find(match => match.text.includes(wanted)))?.element;
+};
+const __resolve = target => {
+  if (typeof target !== 'string') return target;
+  if (target.startsWith('text=')) return __byText('button, a, label, [role="button"], [role="link"]', target.slice(5));
+  try { return $(target); }
+  catch (error) {
+    // Also accept the common selector:has-text("text") form, including comma-separated alternatives.
+    const part = /\s*([^,]+?):has-text\(\s*(?:"([^"]*)"|'([^']*)')\s*\)\s*(,\s*(?=\S)|$)/gy;
+    let found;
+    let end = 0;
+    for (const match of target.matchAll(part)) {
+      found ??= __byText(match[1].trim(), match[2] ?? match[3]);
+      end = match.index + match[0].length;
+    }
+    if (end && end === target.length) return found;
+    throw error;
+  }
+};
 const __point = target => {
   if (target === undefined) return { x: innerWidth / 2, y: innerHeight / 2 };
   if (target && typeof target === 'object' && !(target instanceof Element)) return { x: Number(target.x), y: Number(target.y) };
@@ -51,12 +76,52 @@ const __point = target => {
   if (!box.width && !box.height) throw new Error('the element is not visible: ' + target);
   return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
 };
-const click = (target, options = {}) => __call('click', { ...__point(target), ...options });
+const __hitPoint = (element, label = false) => {
+  element.scrollIntoView({ block: 'center', inline: 'center' });
+  const box = element.getBoundingClientRect();
+  const left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
+  const top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+  if (left >= right || top >= bottom) return;
+  const y = (top + bottom) / 2;
+  for (const fraction of label ? [0.5, 0.1, 0.9] : [0.5]) {
+    const x = left + (right - left) * fraction;
+    const hit = document.elementFromPoint(x, y);
+    if (hit && element.contains(hit) && (!label || !hit.closest('a, button, input, select, textarea'))) return { x, y };
+  }
+};
+const click = (target, options = {}) => {
+  const element = __resolve(target);
+  if (typeof target === 'string' && !element) throw new Error('no element matches ' + target);
+  if (!(element instanceof Element)) return __call('click', { ...__point(target), ...options });
+  let point = __hitPoint(element);
+  if (!point && element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type)) {
+    for (const label of element.labels ?? []) {
+      point = __hitPoint(label, true);
+      if (point) break;
+    }
+  }
+  if (!point) throw new Error('the element is hidden or covered: ' + (typeof target === 'string' ? target : element.localName));
+  return __call('click', { ...point, ...options });
+};
 const drag = (from, to, options = {}) => __call('drag', { from: __point(from), to: __point(to), ...options });
 const press = (key, options = {}) => __call('press', { key, ...options });
 const keyDown = (key, options = {}) => __call('keyDown', { key, ...options });
 const keyUp = (key, options = {}) => __call('keyUp', { key, ...options });
 const type = text => __call('type', { text: String(text) });
+const fill = async (target, text) => {
+  const field = typeof target === 'string' ? $(target) : target;
+  const editable = field instanceof HTMLTextAreaElement ||
+    field instanceof HTMLInputElement && ['text', 'search', 'tel', 'url', 'email', 'password'].includes(field.type);
+  if (!editable || field.matches(':disabled, [readonly]') || !field.checkVisibility({ visibilityProperty: true })) {
+    throw new Error('fill needs a visible, editable text input or textarea');
+  }
+  field.focus();
+  field.select();
+  if (field.getRootNode().activeElement !== field) throw new Error('could not focus the field');
+  const value = String(text);
+  if (value) await __call('insertText', { text: value });
+  else await press('Backspace');
+};
 // Relative mouse movement, as a pointer-locked page (a first-person camera) reads it: movementX/Y, a frame per step.
 const look = async (dx, dy = 0, options = {}) => {
   const steps = Math.max(1, Math.min(120, options.steps ?? Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 25)));

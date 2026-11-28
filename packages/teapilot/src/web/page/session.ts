@@ -359,6 +359,8 @@ export class PageSession {
         await key('keyUp', String(args.key));
       } else if (op === 'keyDown' || op === 'keyUp') {
         await key(op, String(args.key));
+      } else if (op === 'insertText') {
+        await cdp.send('Input.insertText', { text: String(args.text) }, page);
       } else if (op === 'type') {
         for (const character of String(args.text).slice(0, 2000)) {
           if (character === '\n') { await key('keyDown', 'Enter'); await key('keyUp', 'Enter'); continue; }
