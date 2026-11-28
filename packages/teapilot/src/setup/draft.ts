@@ -122,7 +122,8 @@ export async function modelSources(runtimes: Runtimes, signal: AbortSignal): Pro
       ? { id: driver.id, label: driver.label, driver, summary: [`${driver.label}: ${suitability.summary}`, ...suitability.notes ?? []] }
       : { id: driver.id, label: `${driver.label} · unavailable`, driver, unavailable: suitability.reason, summary: [`${driver.label} is not available on this computer: ${suitability.reason}`] };
   };
-  return [await managed(runtimes.ollama), { id: 'endpoint', label: endpointLabel }, ...runtimes.nvidia ? [await managed(runtimes.nvidia)] : []];
+  const drivers = [runtimes.nvidia, runtimes.inkling].filter((driver): driver is RuntimeDriver => driver !== undefined);
+  return [await managed(runtimes.ollama), { id: 'endpoint', label: endpointLabel }, ...await Promise.all(drivers.map(managed))];
 }
 
 /** Resolve secrets, validate, and enable exactly the given roles. */

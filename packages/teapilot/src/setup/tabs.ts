@@ -265,7 +265,7 @@ async function prepareManaged(s: Session, managed: NonNullable<Session['managed'
     screen.log(`Ready: ${managed.provisioned.map(model => `${model.source} (${model.roles.join(' + ')})`).join(', ')}.`);
     if (await screen.choose('Install models', ['Continue to Usage limits', 'Prepare again'], 0) === 0) return 'limits';
   } else {
-    screen.log(`${managed.driver.label} downloads and loads the model recommended for this computer. Only the capable model runs here; the fast tier stays off.`);
+    screen.log(`${managed.driver.label} downloads and loads its model before live checks.`);
     if (await screen.choose('Install models', ['Download and load the model', 'Choose another model source'], 0) === 1) return 'source';
   }
   managed.provisioned = await screen.lock('Preparing the model...', () => managed.driver.provision({ ui: screen, signal: s.signal, verbose: s.verbose }));

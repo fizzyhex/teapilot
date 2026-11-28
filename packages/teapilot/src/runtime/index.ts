@@ -1,5 +1,6 @@
 import type { ModelConfig } from '../config.js';
 import { ollamaDriver } from './ollama.js';
+import { inklingDriver } from './inkling.js';
 import { tabbyDriver } from './tabby.js';
 import type { RuntimeDriver } from './types.js';
 
@@ -8,8 +9,8 @@ export { isRuntimeError, RuntimeError } from './types.js';
 export { endpointDriver, endpointLabel, type Endpoint } from './endpoint.js';
 
 /** The runtimes TeaPilot can install and run itself. Tests pass their own. */
-export interface Runtimes { ollama: RuntimeDriver; nvidia?: RuntimeDriver }
-export function managedRuntimes(): Runtimes { return { ollama: ollamaDriver, nvidia: tabbyDriver() }; }
+export interface Runtimes { ollama: RuntimeDriver; nvidia?: RuntimeDriver; inkling?: RuntimeDriver }
+export function managedRuntimes(): Runtimes { return { ollama: ollamaDriver, nvidia: tabbyDriver(), inkling: inklingDriver() }; }
 
 /** What the runtimes can tell about a configured model whose endpoint check failed. */
 export async function runtimeHints(model: ModelConfig, signal: AbortSignal, runtimes: Runtimes = managedRuntimes()): Promise<string[]> {
