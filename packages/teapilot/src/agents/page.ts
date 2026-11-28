@@ -8,12 +8,13 @@ import { modelImage, modelImageSize } from '../workspace/images.js';
 import { checkUrl, WebRefusal, type AddressPolicy } from '../web/policy.js';
 import type { Runner } from '../web/agent-browser.js';
 import { CdpTimeout } from '../web/page/cdp.js';
+import type { Point } from '../web/page/controls.js';
 import { diffScreens } from '../web/page/diff.js';
 import type { SiteFiles } from '../web/page/host.js';
 import type { ViewMode } from '../web/page/render-view.mjs';
 import { fullPageLimit, PageSession, viewportOf, type PageEvents, type ScriptResult } from '../web/page/session.js';
 import { noteViewed } from '../web/page/viewed.js';
-import { PageViews, savePageViews, viewModes } from '../web/page/views.js';
+import { PageViews, renderPageFrame, savePageViews, viewModes } from '../web/page/views.js';
 
 /** What page tools need from the session that offers them. */
 export interface PageToolOptions {
@@ -37,7 +38,7 @@ export interface PageToolOptions {
   run?: Runner; address?: AddressPolicy;
 }
 
-interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string }
+interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point }
 /** One tab per conversation (or root), kept between turns while it is in use and closed when it is not. */
 const tabs = new Map<string, Open>();
 const closing = new Map<string, Promise<void>>();
@@ -198,7 +199,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     return shot;
   }
 
-  async function present(views: PageViews, observe: ReturnType<typeof observation>, shot: Awaited<ReturnType<PageSession['screenshot']>> | undefined, full: boolean, report: string[], images: ImageContent[]): Promise<void> {
+  async function present(views: PageViews, observe: ReturnType<typeof observation>, shot: Awaited<ReturnType<PageSession['screenshot']>> | undefined, full: boolean, report: string[], images: ImageContent[]): Promise<Buffer | undefined> {
     const frame = shot && views.frame(shot);
     let png: Buffer | undefined;
     if (observe.save) {
@@ -207,14 +208,14 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
           path => (within(policy.root, path) ? relative(policy.root, path) : path).replaceAll('\\', '/'), report);
       } catch (error) { report.push(`could not save page views: ${error instanceof Error ? error.message : String(error)}`); }
     } else if (observe.inline && frame) {
-      png = frame.pointer ? await import('../web/page/render-view.mjs')
-        .then(({ renderView }) => renderView('default', [frame])).then(view => view.png).catch(() => frame.png) : frame.png;
+      png = await renderPageFrame(frame);
     }
     if (!observe.inline || !png) return;
+    const viewport = !observe.save && !full ? png : undefined;
     const image = await modelImage(png, 'image/png');
-    if (!image) return;
+    if (!image) return viewport;
     images.push(image);
-    if (observe.modes[0] !== 'default') return;
+    if (observe.modes[0] !== 'default') return viewport;
     // The PNG's IHDR gives the screenshot dimensions before modelImage scales it.
     const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
     const size = modelImageSize(width, height);
@@ -222,6 +223,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     else if (size.width !== width || size.height !== height) {
       report.push(`screenshot: ${size.width}×${size.height} pixels for a ${width}×${height} css viewport. for click({x, y}), multiply image x by ${width}/${size.width} and y by ${height}/${size.height}.`);
     } else report.push(`screenshot: ${width}×${height} css pixels.`);
+    return viewport;
   }
 
   /** Where `save` goes: a file the session owns, or a refusal to show the model. */
@@ -244,6 +246,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       const body = script ?? (video ? 'await sleep(3000);' : undefined);
       if (body) result = await session.run(body, Math.min(scriptMs.max, Math.max(1000, (seconds ?? scriptMs.default / 1000) * 1000)), signal, views.input);
     } finally {
+      open.mouse = views.mousePosition;
       try { if (video) await session.stopRecording(); }
       finally { await views.finish(); }
     }
@@ -276,7 +279,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
   const observeParameter = Type.Optional(StringEnum(observationModes, { default: 'none', description: 'observation output: inline, scratchpad file, or none.' }));
   const mode = Type.Union(viewModes.map(value => Type.Literal(value)));
   const presentation = Type.Optional(Type.Union([mode, Type.Array(mode, { minItems: 1, maxItems: viewModes.length, uniqueItems: true })], {
-    description: 'observation format: default (screenshot), before_vs_after or diff (first click and 200ms later or after navigation loads), contact-sheet (first 3s). multiple formats go to the scratchpad. mouse input adds a cursor marker.',
+    description: 'observation format: default (screenshot), before_vs_after or diff (first click and 200ms later or after navigation loads), contact-sheet (first 3s). multiple formats go to the scratchpad. mouse input marks the cursor with viewport css coordinates.',
   }));
   const view: AgentTool = {
     name: 'page_view', label: 'View page',
@@ -325,6 +328,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         catch (error) { return failed(`the browser could not start: ${error instanceof Error ? error.message : String(error)}. if chrome is missing, \`agent-browser install\` downloads one.`); }
         let loaded: Awaited<ReturnType<PageSession['navigate']>>;
         open.viewer = undefined;
+        open.mouse = undefined;
         try { loaded = await session.navigate(url ?? `${session.host.origin}/${local!.split('/').map(encodeURIComponent).join('/')}`, viewport); }
         catch (error) {
           if (!(error instanceof CdpTimeout)) throw error;
@@ -399,12 +403,13 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         running.throwIfAborted();
         const capture = observe.modes.includes('default') || args.diff || Boolean(file && !file.video);
         const shot = capture ? await look(open, false, Boolean(args.diff), report, running) : undefined;
-        await present(views, observe, shot, false, report, images);
+        const viewport = await present(views, observe, shot, false, report, images);
         report.push(...eventLines(session.takeEvents(), session));
         if (observe.outline && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
         if (file && (file.video || shot)) report.push(await saved(file, shot?.png ?? Buffer.alloc(0)));
         if (options.onFrame && open.viewer === options.viewer && !running.aborted) {
-          const frame = shot?.png ?? (!capture ? (await session.screenshot().catch(() => undefined))?.png : undefined);
+          const preview = shot ?? (!capture ? await session.screenshot(false, running).catch(() => undefined) : undefined);
+          const frame = viewport ?? (preview && await renderPageFrame(views.frame(preview)));
           if (frame && !running.aborted) options.onFrame(frame);
         }
         await reportPointerLock(session, report, running);
@@ -423,7 +428,8 @@ export async function previewOpenPage(key: string, viewer: string, operator: boo
     if (open.cancel.signal.aborted || !open.session.open || !open.viewer || (open.viewer !== viewer && !operator)) return undefined;
     keep(open);
     const { png } = await open.session.screenshot();
-    return open.cancel.signal.aborted ? undefined : png;
+    const frame = await renderPageFrame({ png, pointer: open.mouse });
+    return open.cancel.signal.aborted ? undefined : frame;
   });
 }
 

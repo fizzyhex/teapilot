@@ -43,6 +43,8 @@ export class PageViews {
     }
   }
 
+  get mousePosition(): Point | undefined { return this.mouse; }
+
   frame(shot: { png: Buffer; offset?: Point }): ViewFrame { return viewedFrame(shot, this.mouse); }
 
   private async capture(label: string): Promise<ViewFrame> {
@@ -82,8 +84,17 @@ export class PageViews {
 }
 
 function viewedFrame(shot: { png: Buffer; offset?: Point }, mouse?: Point, label?: string): ViewFrame {
-  const pointer = mouse && { x: mouse.x + (shot.offset?.x ?? 0), y: mouse.y + (shot.offset?.y ?? 0) };
+  const pointer = mouse && shot.offset
+    ? { x: mouse.x + shot.offset.x, y: mouse.y + shot.offset.y, viewport: mouse }
+    : mouse;
   return { png: shot.png, label, pointer };
+}
+
+export async function renderPageFrame(frame: ViewFrame): Promise<Buffer> {
+  if (!frame.pointer) return frame.png;
+  return await import('./render-view.mjs')
+    .then(({ renderView }) => renderView('default', [frame]))
+    .then(view => view.png, () => frame.png);
 }
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);

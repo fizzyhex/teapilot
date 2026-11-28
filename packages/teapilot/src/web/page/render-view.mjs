@@ -2,19 +2,45 @@ import canvas from '@napi-rs/canvas';
 
 const { createCanvas, loadImage } = canvas;
 
-function pointer(context, point, scale = 1) {
+function pointer(context, point, width, height, scale = 1) {
   if (!point) return;
   const x = point.x * scale, y = point.y * scale;
+  if (x < 0 || y < 0 || x >= width || y >= height) return;
+  context.save();
+  const green = '#59ff42';
+  const outline = '#15151b';
   context.beginPath();
-  context.arc(x, y, 9, 0, 2 * Math.PI);
-  context.lineWidth = 5;
-  context.strokeStyle = '#15151b';
+  context.moveTo(x, y);
+  context.lineTo(x, y + 19);
+  context.lineTo(x + 5, y + 14);
+  context.lineTo(x + 8.5, y + 21.5);
+  context.lineTo(x + 12, y + 20);
+  context.lineTo(x + 8.5, y + 12.5);
+  context.lineTo(x + 15.5, y + 12.5);
+  context.closePath();
+  context.fillStyle = green;
+  context.fill();
+  context.lineWidth = 1.25;
+  context.lineJoin = 'round';
+  context.strokeStyle = outline;
   context.stroke();
-  context.lineWidth = 2;
-  context.strokeStyle = '#ffda54';
-  context.stroke();
-  context.fillStyle = '#ffda54';
-  context.fillRect(x - 1, y - 1, 2, 2);
+
+  const { x: cssX, y: cssY } = point.viewport ?? point;
+  const label = `x:${Number(cssX.toFixed(2))} y:${Number(cssY.toFixed(2))}`;
+  context.font = '18px Consolas, "DejaVu Sans Mono", Menlo, "Courier New", "Liberation Mono", "Noto Sans Mono"';
+  context.textBaseline = 'middle';
+  const labelHeight = 26, margin = 4;
+  const labelWidth = Math.min(Math.ceil(context.measureText(label).width) + 16, width - 2 * margin);
+  const side = x + 20 + labelWidth + margin <= width ? x + 20 : x - 5 - labelWidth;
+  const left = Math.max(margin, Math.min(side, width - margin - labelWidth));
+  const top = Math.max(margin, Math.min(y - labelHeight / 2, height - margin - labelHeight));
+  context.beginPath();
+  context.roundRect(left, top, labelWidth, labelHeight, 5);
+  context.fillStyle = outline;
+  context.fill();
+  context.fillStyle = green;
+  context.fillText(label, left + 8, top + labelHeight / 2, labelWidth - 16);
+  context.restore();
 }
 
 function labelledFrames(images, frames, columns, maxSide) {
@@ -38,7 +64,7 @@ function labelledFrames(images, frames, columns, maxSide) {
     context.rect(0, 0, image.width * scale, image.height * scale);
     context.clip();
     context.drawImage(image, 0, 0, image.width * scale, image.height * scale);
-    pointer(context, frame.pointer, scale);
+    pointer(context, frame.pointer, image.width * scale, image.height * scale, scale);
     context.restore();
   });
   return output;
@@ -91,6 +117,6 @@ export async function renderView(mode, frames) {
   const output = diff?.canvas ?? createCanvas(after.width, after.height);
   const context = output.getContext('2d');
   if (!diff) context.drawImage(after, 0, 0);
-  pointer(context, frame.pointer);
+  pointer(context, frame.pointer, output.width, output.height);
   return { png: await output.encode('png'), changed: diff?.changed };
 }

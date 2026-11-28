@@ -241,11 +241,11 @@ addEventListener('click', () => {
   ]);
   expect(await viewPixel(comparison!, 10, 100)).toEqual([255, 255, 255, 255]);
   expect(await viewPixel(comparison!, 330, 100)).toEqual([0, 0, 255, 255]);
-  expect(await viewPixel(comparison!, 360, 74)).toEqual([255, 218, 84, 255]);
+  expect(await viewPixel(comparison!, 363, 81)).toEqual([89, 255, 66, 255]);
   expect(await viewPixel(diff!, 10, 100)).toEqual([230, 30, 60, 255]);
   expect(await viewPixel(contact!, 330, 100)).toEqual([0, 0, 255, 255]);
   expect(await viewPixel(contact!, 10, 548)).toEqual([0, 128, 0, 255]);
-  expect(await viewPixel(still!, 80, 80)).toEqual([255, 218, 84, 255]);
+  expect(await viewPixel(still!, 83, 87)).toEqual([89, 255, 66, 255]);
   expect(await viewPixel(raw!, 80, 80)).toEqual([0, 128, 0, 255]);
   execFileSync(process.execPath, [join(dir, 'render.mjs')], { cwd: f.cwd });
   expect(await readFile(join(dir, 'diff.png'))).toEqual(diff);
@@ -313,20 +313,30 @@ canvas.addEventListener('click', event => {
   const initial = await act!.execute('2', { observe: 'inline' });
   expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels for a 1280×800 css viewport') });
   expect(initial.content[1]).toMatchObject({ type: 'image' });
+  expect(frames.at(-1)).toEqual(before);
   const missing = await act!.execute('3', { script: "await click('text=Done')", screenshot: false });
   expect(missing.details).toMatchObject({ outcome: { failed: true } });
   const click = await act!.execute('4', { observe: 'inline', script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
   expect(click.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
   expect(click.content[0]).toMatchObject({ text: expect.not.stringContaining('since your last look') });
+  const inline = click.content[1];
+  expect(inline?.type).toBe('image');
+  if (inline?.type === 'image') {
+    expect(await viewPixel(Buffer.from(inline.data, 'base64'), 532, 454)).toEqual([21, 21, 27, 255]);
+  }
   const current = await previewOpenPage(f.cwd, 'operator', true);
   expect(current).toEqual(frames.at(-1));
-  expect(current).not.toEqual(before);
+  expect(await viewPixel(current!, 643, 582)).toEqual([89, 255, 66, 255]);
+  expect(await viewPixel(current!, 665, 567)).toEqual([21, 21, 27, 255]);
   const refreshed = await act!.execute('5', { diff: true });
   expect(refreshed.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
+  expect(await viewPixel(frames.at(-1)!, 643, 582)).toEqual([255, 255, 255, 255]);
   const scrolled = await act!.execute('6', { script: 'await wheel(120, {x: 640, y: 400}); return await waitFor(() => window.wheelEvent)', screenshot: false });
   expect(scrolled.content[0]).toMatchObject({ text: expect.stringContaining('script returned: [\n 120,\n 640,\n 400\n]') });
   expect(scrolled.content).toHaveLength(1);
   expect(frames).toHaveLength(5);
+  expect(await viewPixel(frames.at(-1)!, 643, 407)).toEqual([89, 255, 66, 255]);
+  expect(await viewPixel(frames.at(-1)!, 665, 392)).toEqual([21, 21, 27, 255]);
 });
 
 it.skipIf(!bin)('runs saved moves and releases input on completion, timeout and abort', { timeout: 120_000 }, async () => {
