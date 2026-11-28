@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import type { ActionRowBuilder, APIModalInteractionResponseCallbackData, Attachment, BaseMessageOptions, ButtonBuilder, ButtonInteraction, ChatInputCommandInteraction, ClientOptions, Message, MessageActionRowComponentBuilder, MessageContextMenuCommandInteraction, RequestMethod, RouteLike, SendableChannels, StringSelectMenuInteraction } from 'discord.js';
+import type { ActionRowBuilder, APIModalInteractionResponseCallbackData, Attachment, BaseMessageOptions, ButtonBuilder, ButtonInteraction, ChatInputCommandInteraction, ClientOptions, Message, MessageActionRowComponentBuilder, MessageContextMenuCommandInteraction, MessageEditOptions, RequestMethod, RouteLike, SendableChannels, StringSelectMenuInteraction } from 'discord.js';
 import type { IncomingMessage } from './access.js';
 import type { SideAnswer } from './aside-store.js';
 import type { CardButton, CardControls, DiscordTransport } from './bridge.js';
@@ -20,6 +20,7 @@ import { emptyClipboard, expandPrefix, type Paste } from './share.js';
 import type { CheckpointDecision } from '../agents/checkpoint.js';
 import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointSession, pausedCheckpoint, type CheckpointAsk } from './checkpoint.js';
 import { browserMenu } from './commands.js';
+import { pagePreviewName } from './page-preview.js';
 
 /** How far the Reply menu follows a message's replies back, and how long it may spend fetching them. */
 const replyChainDepth = 10;
@@ -151,6 +152,7 @@ const noop = () => undefined;
 const choicePrefix = 'teapilot-choice:';
 /** Custom id prefix of status card buttons: `teapilot-card:<button>`; the card's message id finds its turn. */
 const cardPrefix = 'teapilot-card:';
+const queuePrefix = 'teapilot-queue:';
 /** Added to a status card once Discord stops its interaction's updates. */
 const pauseNote = '-# live updates frozen... discord stops them after 15 minutes. press **resume** to catch up!';
 /** Custom id prefix of a plan's buttons: `teapilot-plan:<action>`; the plan's last message id finds its controls. */
@@ -224,8 +226,8 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     allowedMentions: { parse: [] },
     rest: { agent: restAgent() },
   });
-  type CardMessage = BaseMessageOptions & { flags?: typeof MessageFlags.SuppressEmbeds };
-  type FeedMessage = BaseMessageOptions & { flags?: typeof MessageFlags.SuppressEmbeds | typeof MessageFlags.SuppressNotifications };
+  type CardMessage = BaseMessageOptions & Pick<MessageEditOptions, 'attachments'> & { flags?: typeof MessageFlags.SuppressEmbeds };
+  type FeedMessage = Omit<CardMessage, 'flags'> & { flags?: typeof MessageFlags.SuppressEmbeds | typeof MessageFlags.SuppressNotifications };
   // SuppressNotifications is a creation flag, not an editable message flag.
   const editable = (payload: FeedMessage): CardMessage => ({ ...payload, flags: payload.flags === MessageFlags.SuppressNotifications ? undefined : payload.flags });
   const pending = new Map<string, { text: string; users: boolean; resolve(approved: boolean): void }>();
@@ -233,6 +235,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
   // Checkpoint cards: anyone who may use teapilot here can continue, steer or stop; details are private.
   const pendingCheckpoints = new Map<string, { details: string; steering(): boolean; resolve(decision: CheckpointDecision, actor?: string): void }>();
   const cards = new Map<string, CardControls['press']>();
+  const queued = new Map<string, (userId: string) => string | undefined>();
   const remember = (id: string, controls: CardControls) => {
     cards.delete(id); cards.set(id, controls.press);
     if (cards.size > cardLimit) cards.delete(cards.keys().next().value!);
@@ -250,8 +253,22 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
       ...(paused ? [new ButtonBuilder().setCustomId(`${cardPrefix}resume`).setLabel('Resume').setStyle(ButtonStyle.Primary)] : []),
       ...(controls.stop ? [new ButtonBuilder().setCustomId(`${cardPrefix}stop`).setLabel('Stop').setStyle(ButtonStyle.Secondary)] : []),
+      ...(controls.preview ? [new ButtonBuilder().setCustomId(`${cardPrefix}preview`).setLabel(controls.preview === 'on' ? 'Pause Preview' : 'Preview Page').setStyle(ButtonStyle.Secondary)] : []),
       new ButtonBuilder().setCustomId(`${cardPrefix}details`).setLabel('Details').setStyle(ButtonStyle.Secondary))],
   });
+  const previewPayload = (frame: Buffer): FeedMessage => ({ content: '-# page preview', files: attachments([{ name: pagePreviewName, data: frame }]), flags: MessageFlags.SuppressNotifications, ...quiet });
+  const queueNotice = (post: (payload: FeedMessage) => Promise<string>, revise: (id: string, payload: FeedMessage) => Promise<unknown>): NonNullable<DiscordTransport['queueNotice']> => async (text, press) => {
+    const nonce = randomUUID();
+    queued.set(nonce, press);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(new ButtonBuilder().setCustomId(`${queuePrefix}${nonce}`).setLabel('Steer').setStyle(ButtonStyle.Secondary));
+    let id: string;
+    try { id = await post({ content: text, components: [row], ...quiet }); }
+    catch (error) { queued.delete(nonce); throw error; }
+    return async text => {
+      queued.delete(nonce);
+      await revise(id, { content: text, components: [], ...quiet });
+    };
+  };
   /** Plans whose buttons still answer, by the id of their last message; the oldest are forgotten first. */
   const plans = new Map<string, PlanControls>();
   const planRow = (controls: PlanControls) => controls.actions.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(controls.actions.map(action => {
@@ -338,6 +355,18 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       async sendFiles(text, files) { return (await channel.send({ content: text, files: attachments(files), ...reply() })).id; },
       async answer(message) { const posted = await channel.send({ ...answerPayload(message), ...reply() }); sent.set(posted.id, posted); return posted.id; },
       async edit(id, text) { const message = sent.get(id) ?? await channel.messages.fetch(id); await message.edit({ content: text, ...quiet }); },
+      queueNotice: queueNotice(async payload => (await channel.send({ ...payload, ...reply() })).id,
+        (id, payload) => channel.messages.edit(id, editable(payload))),
+      async pagePreview(frame, id, onPosted) {
+        const payload = previewPayload(frame);
+        if (!id) {
+          const message = await channel.send(payload);
+          onPosted?.(message.id);
+          return message.id;
+        }
+        await channel.messages.edit(id, { ...editable(payload), attachments: [] });
+        return id;
+      },
       card(text, controls, id) { return serialCard(async () => {
         const payload = cardPayload(text, controls);
         const message = id ? await (sent.get(id) ?? await channel.messages.fetch(id)).edit(payload) : await channel.send(payload);
@@ -431,6 +460,13 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       sendFiles: (text, files) => feed.post({ content: text, files: attachments(files), components: buttons(), ...quiet }),
       answer: message => feed.post(answerPayload(message) as CardMessage),
       edit: (id, text) => feed.revise(id, { content: text, ...quiet }),
+      queueNotice: queueNotice(payload => feed.post(payload), (id, payload) => feed.revise(id, payload)),
+      pagePreview: (frame, id, onPosted) => serialCard(async () => {
+        const payload = previewPayload(frame);
+        if (!id) return feed.post(payload, onPosted);
+        await feed.revise(id, { ...payload, attachments: [] });
+        return id;
+      }),
       card(text, given, id) {
         return serialCard(async () => {
           controls = given;
@@ -597,11 +633,31 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     });
   };
 
-  /** Posts what the invoker copied with Apps → Share: an answer as replies to the command, or an app, moved here. */
+  /** Posts what the invoker copied with Apps → Share. */
   const paste = async (interaction: ChatInputCommandInteraction) => {
     const clip = handlers.paste?.(interaction.user.id) ?? { note: emptyClipboard };
     if ('note' in clip) { await interaction.reply({ content: clip.note, flags: MessageFlags.Ephemeral, ...quiet }); return; }
     if ('playId' in clip) { await moveApp(interaction, clip.playId); return; }
+    if ('preview' in clip) {
+      await interaction.reply({ content: 'pasting preview…', flags: MessageFlags.Ephemeral, ...quiet });
+      const { channel, oneShot } = await placement(interaction);
+      const link = webhookLink(interaction, false, false);
+      const post = !oneShot && channel ? transport(channel).pagePreview! : async (frame: Buffer, id?: string) => {
+        const payload = previewPayload(frame);
+        if (!id) return link.post(payload);
+        await link.revise(id, { ...payload, attachments: [] });
+        return id;
+      };
+      try {
+        const copy = await clip.preview.paste(interaction.channelId, post, oneShot ? link.expires : undefined);
+        clip.remember(copy.id);
+        await interaction.editReply({ content: copy.alreadyPosted ? 'this preview is already here.' : 'preview pasted!', ...quiet });
+      } catch (error) {
+        log(`Discord: could not paste a page preview: ${failure(error)}`);
+        await interaction.editReply({ content: 'could not paste the page preview here.', ...quiet }).catch(noop);
+      }
+      return;
+    }
     await interaction.deferReply();
     const link = webhookLink(interaction, false);
     for (const message of clip.messages) await link.post(answerPayload(message) as CardMessage);
@@ -936,6 +992,12 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       return;
     }
     if (!interaction.isButton()) return;
+    if (interaction.customId.startsWith(queuePrefix)) {
+      const press = queued.get(interaction.customId.slice(queuePrefix.length));
+      const refusal = press ? press(interaction.user.id) : 'this message is no longer waiting to steer.';
+      await interaction.reply({ content: refusal ?? 'steering the running turn…', flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
+      return;
+    }
     if (interaction.customId.startsWith(choicePrefix)) {
       const [nonce, index] = interaction.customId.slice(choicePrefix.length).split(':');
       const entry = choices.get(nonce ?? '');
@@ -1068,7 +1130,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       return;
     }
     if (interaction.customId.startsWith(cardPrefix)) {
-      if (!['stop', 'details'].includes(interaction.customId.slice(cardPrefix.length))) {
+      if (!['stop', 'details', 'preview'].includes(interaction.customId.slice(cardPrefix.length))) {
         await interaction.reply({ content: 'use Apps → repost this! to bring this card back.', flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
         return;
       }

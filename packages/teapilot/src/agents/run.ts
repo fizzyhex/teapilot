@@ -43,7 +43,7 @@ import { skillCache } from '../skills/cache.js';
 import { SkillStore } from '../skills/store.js';
 import { skillQuery, skillReferencePrefix, skillSource, skillTools } from './skills.js';
 import { checkpointInspection, checkpointTool, taskwriteTool, workflowTasks, type CheckpointRecord, type HandoffReason, type Workflow } from './checkpoint.js';
-import { steerNotice, type Steering } from './steering.js';
+import { steerNotice, type Steer, type Steering } from './steering.js';
 
 export interface AttemptInput {
   config: Config; tier: Tier; workload: Workload; cwd: string; prompt: string; web: boolean;
@@ -78,6 +78,7 @@ export interface AttemptInput {
   browserKey?: string;
   /** What a person sends while the request runs (agents/steering.ts); only the instructor reads it. */
   steering?: Steering;
+  onPageFrame?: (png: Buffer) => void;
   /** A reasoning level in place of the tier's, as a junior's type may ask for (agents/delegate.ts juniorProfile). */
   thinking?: ThinkingLevel;
   /** This attempt's place in its request, from 0, for traces. */
@@ -307,7 +308,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     // A browser for the pages the session's files make, served from the same root its file tools work in.
     const pagePolicy = ownFiles ? ownPolicy : repository ? policy : undefined;
     const browser = pagePolicy && model.toolCalling && !input.side ? await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin) : undefined;
-    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, tabKey: input.junior ? input.scratch : input.browserKey, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc }));
+    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, tabKey: input.junior ? input.scratch : input.browserKey, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc, viewer: input.access?.senderId, onFrame: input.junior ? undefined : input.onPageFrame }));
     if (scratch && model.toolCalling) setup.systemPrompt += '\n' + scratchPrompt(scratch, ownFiles && workspaceFolder !== undefined && within(workspaceFolder, scratch.folder));
     if (config.test?.fixture && model.toolCalling) setup.tools.push(fixtureTool(config.test.fixture, () => telemetry.event('fixture_invocation', { tool: config.test!.fixture!.name, attempt: input.attempt ?? 0 })));
     if (task && model.toolCalling && !input.side && !input.casual) setup.tools.push(...taskTools(task, actor));
@@ -599,6 +600,16 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   const tipFor = new Map<string, string>();
   let planRepair = false;
   let planRepairNotice = false;
+  let steers: Steer[] = [];
+  let steerMessage: Message | undefined;
+  const stageSteers = (): Message | undefined => {
+    steers = input.junior ? [] : input.steering?.drain() ?? [];
+    if (!steers.length) return undefined;
+    steerMessage = { role: 'user', content: steerNotice(steers.map(steer => steer.text)), timestamp: Date.now() };
+    input.onEvent?.({ type: 'steer' });
+    void telemetry.event('steer', { count: steers.length });
+    return steerMessage;
+  };
   const agent = new Agent({
     initialState: { model: piModel(model, profile), systemPrompt: setup.systemPrompt, tools: setup.tools, thinkingLevel: profile.thinking, messages: [...history, ...input.resume?.messages ?? []] },
     streamFn: (...args) => {
@@ -636,8 +647,6 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       return context === given ? undefined : { context };
     },
     prepareNextTurnWithContext: async ({ context }) => {
-      // What a person sent while this ran reaches the instructor with its next call, whatever else that call is told.
-      const steers = input.junior ? [] : input.steering?.drain() ?? [];
       // Without a checkpoint to pause at, a stop asks for an answer from what is already known.
       if (!input.junior && input.steering?.stopRequested && !checkpointing && !evidence.answerNow) { evidence.answerNow = true; evidence.answerWhy = 'the user asked you to wrap up'; }
       const turn = await (async (): Promise<AgentLoopTurnUpdate | undefined> => {
@@ -689,12 +698,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       })();
       // Background juniors' results arrive as they finish, like steers, whatever else this turn is told.
       const arrived = delegation?.deliver() ?? [];
-      if (!steers.length && !arrived.length) return turn;
+      const direction = stageSteers();
+      if (!direction && !arrived.length) return turn;
       const extra: Message[] = arrived.map(text => ({ role: 'user', content: text, timestamp: Date.now() }));
-      if (steers.length) {
-        extra.push({ role: 'user', content: steerNotice(steers), timestamp: Date.now() });
-        void telemetry.event('steer', { count: steers.length });
-      }
+      if (direction) extra.push(direction);
       return { ...turn, messages: [...turn?.messages ?? [], ...extra] };
     },
       beforeToolCall: async ({ toolCall }) => {
@@ -876,6 +883,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         if (!budgetDenialSynthesisStarted) { budgetDenialSynthesisStarted = true; return { action: 'continue' }; }
         return { action: 'end' };
       }
+      if (!input.junior && input.steering?.pending && message.stopReason === 'stop' &&
+          inference.turns < config.policy.limits.maxTurns && allowance.remaining().modelCalls > 0) return { action: 'continue' };
       if (delegation?.running.length && message.stopReason === 'stop' && !message.content.some(part => part.type === 'toolCall')) {
         if (!juniorsChallenged) { juniorsChallenged = true; juniorsNotice = true; return { action: 'continue' }; }
         delegation.cancelAll('its instructor answered without it');
@@ -909,6 +918,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   if (input.resume) await telemetry.event('attempt_resume', { attempt: input.attempt ?? 0, messages: input.resume.messages.length, summarised: Boolean(input.resume.summary) });
   agent.subscribe(event => {
     if (!input.junior && event.type === 'message_end' && event.message.role === 'assistant') {
+      if (event.message.stopReason !== 'error' && event.message.stopReason !== 'aborted') {
+        for (const steer of steers.splice(0)) steer.delivered?.();
+        steerMessage = undefined;
+      }
       const calls = event.message.content.filter(part => part.type === 'toolCall').map(part => ({
         id: part.id, name: part.name,
         ...(part.name === 'delegate_task' && typeof (part.arguments as { junior?: unknown }).junior === 'string' ? { junior: (part.arguments as { junior: string }).junior } : {}),
@@ -969,6 +982,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         results.push({ role: 'toolResult', toolCallId: `carried_skill_${index}`, toolName: 'skill', content: loaded.content, details: loaded.details, isError: false, timestamp: Date.now() } as Message);
       } catch { /* changed or unreadable since: the catalog still offers it */ }
     }
+    const direction = stageSteers();
+    if (direction) agent.steer(direction);
     if (calls.length) {
       const pi = piModel(model, profile);
       await agent.prompt([
@@ -979,6 +994,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     } else await agent.prompt(input.prompt, pictures.length ? pictures : undefined);
   } finally {
     terminated = true;
+    if (steers.length) input.steering?.restore(steers);
     // An attempt never leaves a junior working behind it.
     if (delegation?.running.length) { delegation.cancelAll('the attempt ended'); await delegation.idle(); }
     if (!input.junior) allowance.finishQueuedBatch();
@@ -1020,7 +1036,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   // What the model last saw of this request, for a retry on the same model: after a compaction here, everything after
   // its summary (which may reach back into earlier turns); otherwise everything after the earlier turns it opened with.
   const compactedHere = lead !== opening.lead;
-  const carried = success ? undefined : carryOver((live as Message[]).filter(message => (message.role as string) !== 'system' && message !== lead && (compactedHere || !opening.history.has(original(message)))));
+  const carried = success ? undefined : carryOver((live as Message[]).filter(message => (message.role as string) !== 'system' && message !== lead &&
+    original(message) !== steerMessage && (compactedHere || !opening.history.has(original(message)))));
   const relPath = (path: string) => relative(ownFiles && within(ownRoot!, path, true) ? ownRoot! : input.cwd, path) || path;
   const changedFiles = [...evidence.changedFiles].map(relPath);
   const fileSizes = Object.fromEntries([...evidence.fileSizes].map(([path, size]) => [relPath(path), size]));

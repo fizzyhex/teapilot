@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { ExecutionPolicy } from '../src/execution/policy.js';
 import { canvasLibrary, encode } from '../src/discord/images.js';
-import { closePage, closePages, pageTools } from '../src/agents/page.js';
+import { closePage, closePages, pageTools, previewOpenPage } from '../src/agents/page.js';
 import { pickTip } from '../src/agents/tips.js';
 import { findAgentBrowser, type Runner } from '../src/web/agent-browser.js';
 import { isPublicAddress } from '../src/web/policy.js';
@@ -208,8 +208,13 @@ canvas.addEventListener('click', event => {
 });
 </script>`);
   const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, undefined, true);
-  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true });
+  const frames: Buffer[] = [];
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true, viewer: 'alice', onFrame: frame => frames.push(frame) });
   await view!.execute('1', { path: '.' });
+  const before = await previewOpenPage(f.cwd, 'alice', false);
+  expect(before?.length).toBeGreaterThan(0);
+  expect(await previewOpenPage(f.cwd, 'bob', false)).toBeUndefined();
+  expect(frames).toHaveLength(0);
   const initial = await act!.execute('2', {});
   expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels for a 1280×800 css viewport') });
   expect(initial.content[1]).toMatchObject({ type: 'image' });
@@ -217,10 +222,15 @@ canvas.addEventListener('click', event => {
   expect(missing.details).toMatchObject({ outcome: { failed: true } });
   const click = await act!.execute('4', { script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
   expect(click.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
+  const current = await previewOpenPage(f.cwd, 'operator', true);
+  expect(current).toEqual(frames.at(-1));
+  expect(current).not.toEqual(before);
   const refreshed = await act!.execute('5', {});
   expect(refreshed.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
   const scrolled = await act!.execute('6', { script: 'await wheel(120, {x: 640, y: 400}); return await waitFor(() => window.wheelEvent)', screenshot: false });
   expect(scrolled.content[0]).toMatchObject({ text: expect.stringContaining('script returned: [\n 120,\n 640,\n 400\n]') });
+  expect(scrolled.content).toHaveLength(1);
+  expect(frames).toHaveLength(5);
 });
 
 it.skipIf(!bin)('runs saved moves and releases input on completion, timeout and abort', { timeout: 120_000 }, async () => {

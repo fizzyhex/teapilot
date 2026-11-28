@@ -1,6 +1,7 @@
 import { layout, type Message as AnswerMessage, type Resolved } from 'pretty-send';
 import { casualLines, paceLines } from '../casual.js';
 import { runSession, type SessionExtension } from '../chat.js';
+import { Steering } from '../agents/steering.js';
 import type { CheckpointView, HostDependencies, HostRequest, HostResult } from '../host.js';
 import type { CheckpointDecision } from '../agents/checkpoint.js';
 import { checkpointWaitMs, type CheckpointAsk } from './checkpoint.js';
@@ -20,10 +21,11 @@ import { approvePrompt, changePrompt, extractPlan, juniorsPrompt, planMessages, 
 import { chunk, StatusCard, throttle, viewSourcePrefix, type CardReply } from './render.js';
 import type { Posted } from './share.js';
 import type { SkillPreferences } from '../skills/settings.js';
+import { PagePreview, type PostPagePreview, type SharedPagePreview } from './page-preview.js';
 
-export type CardButton = 'stop' | 'details';
-/** A status card's buttons: Details always, Stop while `stop` is set. */
-export interface CardControls { stop: boolean; press(button: CardButton, userId: string): CardReply }
+export type CardButton = 'stop' | 'details' | 'preview';
+export interface CardControls { stop: boolean; preview?: 'off' | 'on'; press(button: CardButton, userId: string): CardReply }
+type QueueNotice = (text: string, press: (userId: string) => string | undefined) => Promise<(text: string) => Promise<void>>;
 
 /** Everything the bridge needs from Discord for one conversation (a DM or a thread). */
 export interface DiscordTransport {
@@ -31,6 +33,8 @@ export interface DiscordTransport {
   edit(messageId: string, text: string): Promise<void>;
   /** Posts a turn's status card, or with `id` replaces it. Each press is answered privately with `press`'s reply. */
   card(text: string, controls: CardControls, id?: string): Promise<string>;
+  queueNotice?: QueueNotice;
+  pagePreview?: PostPagePreview;
   /** Post approve/deny buttons. Operators may answer; with `users`, so may whitelisted users. Resolves false when `signal` aborts first. */
   askApproval(text: string, signal: AbortSignal, users?: boolean): Promise<boolean>;
   /** Continuation batches auto-approve after a short response window; absent transports fail closed. */
@@ -53,6 +57,7 @@ export interface DiscordTransport {
 
 /** A plan on Discord: its messages, and where it is in being refined. */
 interface PlanState { text: string; ids: string[]; /** A prompt from its buttons is being worked on. */ revising: boolean; done: boolean }
+interface InboxMessage { text: string; sender?: string; senderName?: string; yolo?: boolean; quiet?: boolean }
 
 /** runHost holds the state lock, so turns from every conversation run one at a time. */
 export class TurnQueue {
@@ -95,6 +100,7 @@ export interface ConversationOptions {
   onHistory?: (history: ConversationTurn[]) => void;
   /** Receives each answer's messages once they are posted, so sharing one of them copies the whole answer. */
   onAnswer?: (trail: Posted[]) => void;
+  onPagePreview?: (id: string, preview: SharedPagePreview, mayShare: (userId: string) => boolean) => void;
   /** Receives completion after the answer and any status card have been sent. */
   onTurnEnd?: (result: Pick<HostResult, 'status' | 'requestId'>) => void;
   /**
@@ -115,11 +121,11 @@ export interface ConversationOptions {
 /** Image types Discord shows in a gallery or thumbnail. */
 const shown = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
-const discordHelp ='`/stop` - cancel the running turn\n`/skills` - choose repository sets or individual skills; save conversation, personal or global choices\n`/convo clear` - clear the context window; the workspace keeps its files\n`/convo grants` - see and change what teapilot may do here\n`/workspace clear|name|tree` - delete, name or list the workspace\'s files\n`/preview` - screenshot the web page teapilot made, with a link to open it\n`/new` - clear both\n`/btw` - ask a question without polluting the context window.\n`/plan` - get an implementation plan to discuss before anything is changed.\n`/rfc` - get a design proposal to discuss before anything is changed.';
+const discordHelp ='`/stop` - cancel the running turn\n`/skills` - choose repository sets or individual skills; save conversation, personal or global choices\n`/convo clear` - clear the context window; the workspace keeps its files\n`/convo grants` - see and change what teapilot may do here\n`/workspace clear|name|tree` - delete, name or list the workspace\'s files\n`/preview` - screenshot the current browser tab or open a workspace page with `page:`\n`/new` - clear both\n`/btw` - ask a question without polluting the context window.\n`/plan` - get an implementation plan to discuss before anything is changed.\n`/rfc` - get a design proposal to discuss before anything is changed.';
 
 /** One Discord conversation driving one teapilot session with its own history and grants. */
 export class Conversation {
-  private readonly inbox: Array<{ text: string; sender?: string; senderName?: string; yolo?: boolean; quiet?: boolean }> = [];
+  private readonly inbox: InboxMessage[] = [];
   /** Who sent the message the current turn is answering; a thread can have several people. */
   private speaker?: string;
   private speakerName?: string;
@@ -129,6 +135,7 @@ export class Conversation {
   private quiet = false;
   private waiting?: { resolve(text: string): void; reject(error: Error): void };
   private turn?: AbortController;
+  private steering?: { queue: Steering; sender?: string; delivered: string[]; notices: Set<(text: string) => void> };
   private sink?: EventSink;
   private reasoning?: (text: string) => void;
   /** The running turn's status card, and how to show a change on it. */
@@ -147,7 +154,7 @@ export class Conversation {
   }
 
   /** Deliver a message from an allowed person. Local commands take effect immediately. */
-  push(text: string, options: { answerOnly?: boolean; sender?: string; senderName?: string; yolo?: boolean; quiet?: boolean } = {}): void {
+  push(text: string, options: Omit<InboxMessage, 'text'> & { answerOnly?: boolean; queueNotice?: () => QueueNotice | undefined } = {}): void {
     // Only the next turn is answer-only, and only if nothing is running to change mid-turn.
     if (options.answerOnly && !this.turn) this.answerOnly = true;
     const trimmed = text.trim();
@@ -164,9 +171,45 @@ export class Conversation {
       return;
     }
     if (command === '/help') void this.say(discordHelp, true);
-    if (this.turn && !['/exit', '/quit'].includes(command ?? '')) void this.say('Queued as your next message.', true);
     if (this.waiting) { const waiting = this.waiting; this.waiting = undefined; this.speaker = options.sender; this.speakerName = options.senderName; this.yolo = options.yolo === true; this.quiet = options.quiet === true; waiting.resolve(text); }
-    else this.inbox.push({ text, sender: options.sender, senderName: options.senderName, yolo: options.yolo, quiet: options.quiet });
+    else {
+      const message = { text, sender: options.sender, senderName: options.senderName, yolo: options.yolo, quiet: options.quiet };
+      this.inbox.push(message);
+      if (this.turn && !['/exit', '/quit'].includes(command ?? '')) this.queued(message, options.answerOnly ? undefined : options.queueNotice);
+    }
+  }
+
+  private queued(message: InboxMessage, makeNotice?: () => QueueNotice | undefined): void {
+    const active = this.steering;
+    const text = message.text.trim();
+    const queued = 'queued as your next message.';
+    const eligible = active && message.sender && active.sender === message.sender && !message.yolo && !message.quiet &&
+      text && !text.startsWith('/') && text.length <= 2000 && !this.turn?.signal.aborted;
+    const notice = eligible ? makeNotice?.() : undefined;
+    if (!active || !notice) {
+      void this.say(queued, true);
+      return;
+    }
+    let selected = false;
+    const posted = notice(queued, userId => {
+      if (message.sender !== userId || (this.options.access && !this.options.access.roleOf(userId))) return 'only the person who sent this message can steer with it.';
+      if (this.steering !== active || this.turn?.signal.aborted) return 'that turn has ended. this message will follow the queue.';
+      if (selected) return 'this message is already steering the turn.';
+      selected = true;
+      active.queue.steer(text, () => {
+        const index = this.inbox.indexOf(message);
+        if (index !== -1) this.inbox.splice(index, 1);
+        active.delivered.push(this.options.redact(text));
+        active.notices.delete(settle);
+        settle('steered the running turn.');
+      });
+      return undefined;
+    }).catch(error => {
+      this.options.log(`${this.options.key}: queue notice failed: ${error}`);
+      void this.say(queued, true);
+    });
+    const settle = (status: string) => { void posted.then(edit => edit?.(status)).catch(error => this.options.log(`${this.options.key}: queue notice update failed: ${error}`)); };
+    active.notices.add(settle);
   }
 
   get active(): boolean { return !this.ended; }
@@ -362,11 +405,27 @@ export class Conversation {
     const typed = !this.answerOnly;
     const speaker = this.speaker;
     const card = new StatusCard(this.options.redact);
+    const steering = { queue: new Steering(), sender: speaker, delivered: [] as string[], notices: new Set<(text: string) => void>() };
+    const mayPreview = (userId: string) => {
+      const role = access?.roleOf(userId);
+      return !access || role === 'operator' || (role !== undefined && userId === speaker);
+    };
+    const preview = !answerOnly && !this.quiet && transport.pagePreview && new PagePreview(transport.pagePreview,
+      error => this.options.log(`${this.options.key}: page preview failed: ${error}`),
+      (id, shared) => this.options.onPagePreview?.(id, shared, mayPreview));
+    let pageAct = false;
     /** The turn's status once it has ended; from then on the card no longer changes. */
     let outcome: string | undefined;
-    const controls = (stop: boolean): CardControls => ({ stop, press: (button, userId) => {
+    const controls = (stop: boolean): CardControls => ({ stop, preview: stop && pageAct && preview ? preview.enabled ? 'on' : 'off' : undefined, press: (button, userId) => {
       if (button === 'details') return card.details(outcome ?? 'running');
       if (outcome || this.turn !== turn || turn.signal.aborted) return { text: 'This turn is already ending.' };
+      if (button === 'preview') {
+        if (!preview || !pageAct) return { text: 'there’s no page preview for this turn.' };
+        if (!mayPreview(userId)) return { text: 'only the person who asked, or an operator, can toggle the preview.' };
+        preview.toggle();
+        refresh();
+        return { text: preview.enabled ? 'page preview on.' : 'page preview paused.' };
+      }
       if (userId !== speaker && !this.operator(userId)) return { text: 'Only the person who asked, or an operator, can stop this turn.' };
       this.options.log(`${this.options.key}: stopped from the status card by ${userId}`);
       this.stop();
@@ -405,6 +464,7 @@ export class Conversation {
       });
     };
     this.sink = event => {
+      if (preview && !event.junior && event.type === 'tool_execution_start' && event.tool === 'page_act') pageAct = true;
       if (event.type === 'skill_discovery_warning' && typeof event.warning === 'string' && !this.skillWarnings.has(event.warning)) {
         this.skillWarnings.add(event.warning);
         if (this.skillWarnings.size > 32) this.skillWarnings.delete(this.skillWarnings.values().next().value!);
@@ -417,6 +477,7 @@ export class Conversation {
           assistantText += event.text;
         } else if (event.type === 'message_end') messageEnded = true;
         else if (event.type === 'tool_execution_start') postCommentary();
+        else if (event.type === 'steer') { assistantText = ''; messageEnded = false; }
       }
       if (typeof event.result === 'string') this.options.log(`${this.options.key}: ${String(event.tool)} -> ${this.options.redact(event.result)}`);
       if (event.type === 'route' && cardState === 'pending' && !answerOnly) {
@@ -433,7 +494,9 @@ export class Conversation {
         signal.throwIfAborted();
         if (typed) this.options.transport.typing();
         if (!answerOnly && card.set('thinking') === 'queued') refresh();
-        return await this.options.run({ ...request, signal }, { approve: this.approve, onEvent: this.onEvent, onReasoning: this.onReasoning, onCheckpoint: this.checkpoint });
+        if (!answerOnly && !this.options.once && !this.quiet) this.steering = steering;
+        return await this.options.run({ ...request, signal, steering: steering.queue,
+          onPageFrame: preview ? frame => preview.capture(frame) : undefined }, { approve: this.approve, onEvent: this.onEvent, onReasoning: this.onReasoning, onCheckpoint: this.checkpoint });
       }, () => { if (answerOnly) void this.say('Queued behind another task.'); else { card.set('queued'); refresh(); } });
     } catch (error) {
       const stopped = turn.signal.aborted;
@@ -442,6 +505,9 @@ export class Conversation {
       this.options.log(`${this.options.key}: ${stopped ? 'stopped' : `failed: ${this.options.redact(message)}`}`);
       result = { requestId: '', success: false, status: stopped ? 'stopped' : 'error', text: stopped ? 'stopped' : `couldn’t finish — ${message}`, spentUsd: 0, receipts: [], attempts: 0 };
     } finally {
+      this.steering = undefined;
+      for (const settle of steering.notices) settle('queued as your next message.');
+      steering.notices.clear();
       clearTimeout(pending);
       clearInterval(typing);
       clearInterval(heartbeat);
@@ -449,6 +515,7 @@ export class Conversation {
       this.reasoning = undefined;
       this.live = undefined;
       if (this.turn === turn) this.turn = undefined;
+      if (preview) await preview.finish();
     }
     await commentary;
     const stopped = !result.success && (result.status === 'cancelled' || result.status === 'stopped');
@@ -487,7 +554,7 @@ export class Conversation {
     this.options.log(`${this.options.key}: ${result.status}; $${result.spentUsd.toFixed(6)}`);
     this.options.onTurnEnd?.({ status: result.status, requestId: result.requestId });
     this.answerOnly = false;
-    return result;
+    return steering.delivered.length ? { ...result, steers: steering.delivered } : result;
   };
 
   private async start(): Promise<void> {

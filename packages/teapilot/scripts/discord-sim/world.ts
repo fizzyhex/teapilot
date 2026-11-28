@@ -114,6 +114,7 @@ export class World {
   private counters = { message: 0, thread: 0, approval: 0, browse: 0, attachment: 0 };
   /** Status cards by message id, as the gateway keeps them; a restart forgets them. */
   private cards = new Map<string, CardControls['press']>();
+  private queueNotices = new Map<string, (userId: string) => string | undefined>();
   private cardResenders = new Map<string, () => Message>();
   /** Plans by the id of their last message, as the gateway keeps them; a restart forgets them. */
   private plans = new Map<string, PlanControls>();
@@ -283,9 +284,27 @@ export class World {
       sendFiles: async (text, files) => this.post(channel, bot.name, { content: text, files }, undefined, reply()).id,
       answer: async message => this.post(channel, bot.name, answerPayload(message), undefined, reply()).id,
       edit: async (id, text) => this.update(this.find(id), { content: text }),
+      queueNotice: async (text, press) => {
+        const message = this.post(channel, bot.name, { content: text, components: [{ type: 1, components: [
+          { type: 2, style: 2, label: 'Steer', custom_id: 'teapilot-queue:steer' },
+        ] }] }, undefined, reply());
+        this.queueNotices.set(message.id, press);
+        return async text => { this.queueNotices.delete(message.id); this.update(message, { content: text, components: [] }); };
+      },
+      pagePreview: async (frame, id, onPosted) => {
+        const payload = { content: '-# page preview', files: [{ name: 'page-preview.webp', data: frame }] };
+        if (!id) {
+          const message = this.post(channel, bot.name, { ...payload, flags: 1 << 12 });
+          onPosted?.(message.id);
+          return message.id;
+        }
+        this.appEdit(this.find(id), payload);
+        return id;
+      },
       card: async (text, controls, id) => {
         const payload = { content: text, components: [{ type: 1, components: [
           ...(controls.stop ? [{ type: 2, style: 2, label: 'Stop', custom_id: 'teapilot-card:stop' }] : []),
+          ...(controls.preview ? [{ type: 2, style: 2, label: controls.preview === 'on' ? 'Pause Preview' : 'Preview Page', custom_id: 'teapilot-card:preview' }] : []),
           { type: 2, style: 2, label: 'Details', custom_id: 'teapilot-card:details' },
         ] }] };
         const message = id ? this.find(cardIds.get(id) ?? id) : this.post(channel, bot.name, payload);
@@ -430,6 +449,11 @@ export class World {
     if (custom.startsWith('teapilot-plan:')) return this.pressPlan(person, message, custom.slice('teapilot-plan:'.length) as PlanAction);
     if (custom.startsWith(browsePrefix)) return this.pressBrowse(person, message, custom.slice(browsePrefix.length));
     if (custom.startsWith(grantPrefix)) return this.pressGrant(person, message, custom.slice(grantPrefix.length) as Permission);
+    if (custom.startsWith('teapilot-queue:')) {
+      const press = this.queueNotices.get(message.id);
+      const content = press ? press(person.id) ?? 'steering the running turn…' : 'this message is no longer waiting to steer.';
+      return this.render(this.post(message.channel, bot.name, { content }, person.name));
+    }
     if (custom.startsWith('teapilot-card:')) return this.pressCard(person, message, custom.slice('teapilot-card:'.length) as CardButton);
     if (custom.startsWith(viewSourcePrefix)) return this.pressViewSource(person, message, custom);
     if (custom.startsWith(expandPrefix)) return this.pressExpand(person, message, custom.slice(expandPrefix.length).split(':')[0]!);
@@ -463,6 +487,12 @@ export class World {
     const clip = handlers.paste?.(person.id) ?? { note: emptyClipboard };
     if ('note' in clip) note(clip.note);
     else if ('messages' in clip) for (const message of clip.messages) seen.push(this.render(this.post(channel, bot.name, answerPayload(message))));
+    else if ('preview' in clip) {
+      const copy = await clip.preview.paste(channel.id, this.transport(channel).pagePreview!);
+      clip.remember(copy.id);
+      if (copy.alreadyPosted) note('this preview is already here.');
+      else seen.push(this.render(this.find(copy.id)));
+    }
     else {
       let settled = false;
       handlers.component({
@@ -598,7 +628,8 @@ ${this.render(this.post(message.channel, bot.name, { content: note }, person.nam
     const reply = press ? press(button, person.id) : { text: 'This turn is no longer available: teapilot restarted since, or the turn is too old.' };
     const note = this.post(message.channel, bot.name, { content: reply.text }, person.name);
     const file = reply.file ? `\n  📎 ${reply.file.name}:\n${reply.file.content.split('\n').map(line => `    ${line}`).join('\n')}` : '';
-    return `${person.name} clicked [${button === 'stop' ? 'Stop' : 'Details'}] on ${message.id}.\n${this.render(note)}${file}`;
+    const label = message.components.flatMap(row => (row.components ?? []) as Json[]).find(control => control.custom_id === `teapilot-card:${button}`)?.label ?? button;
+    return `${person.name} clicked [${label}] on ${message.id}.\n${this.render(note)}${file}`;
   }
 
   /** The newest approval still waiting, if any. */

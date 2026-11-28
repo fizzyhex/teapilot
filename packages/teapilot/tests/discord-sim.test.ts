@@ -1,12 +1,18 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { IS_COMPONENTS_V2, layout } from 'pretty-send';
 import { afterEach, expect, it, vi } from 'vitest';
 import { serveDiscord } from '../src/discord/index.js';
+import { closePage, pageTools } from '../src/agents/page.js';
+import { canvasLibrary } from '../src/discord/images.js';
+import { HistoryStore } from '../src/discord/history-store.js';
+import { ExecutionPolicy } from '../src/execution/policy.js';
+import { findAgentBrowser } from '../src/web/agent-browser.js';
+import { WorkspaceStore } from '../src/workspace/store.js';
 import { viewSourcePrefix } from '../src/discord/render.js';
 import { PlayRuntime, type Pictures } from '../src/discord/play/runtime.js';
 import { PlayStore } from '../src/discord/play/store.js';
@@ -318,6 +324,85 @@ async function service(f: Awaited<ReturnType<typeof models>>, world: World) {
   cleanups.push(async () => { controller.abort(); await done; });
   await vi.waitFor(() => expect(world.connected).toBe(true));
 }
+
+it.each(['steer', 'queue', 'limit'])('handles a queued Discord message in %s mode', async mode => {
+  const f = await fixture(); cleanups.push(f.cleanup);
+  if (mode === 'limit') f.config.policy.limits.maxTurns = 1;
+  const calls: string[] = [];
+  let release!: () => void;
+  const first = new Promise<void>(resolve => { release = resolve; });
+  const server = await mockServer(async (body, request, response) => {
+    if (request.url === '/jev') { jev(response, 'ask.normal'); return; }
+    if (request.url?.endsWith('/models')) { response.end(JSON.stringify({ data: [{ id: 'fast-test' }, { id: 'capable-test' }] })); return; }
+    calls.push(JSON.stringify(body.messages));
+    if (calls.length === 1) await first;
+    completion(response, { text: calls.length === 1 ? 'initial answer' : 'updated answer' });
+  });
+  cleanups.push(server.close);
+  f.config.router.endpoint = `${server.url}/jev`;
+  for (const model of [f.config.models.fast, f.config.models.capable]) model.baseUrl = `${server.url}/v1`;
+  const world = new World();
+  await service({ ...f, server }, world);
+  cleanups.push(release);
+  world.say('op', 'check the project');
+  await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 10_000 });
+  const message = world.say('op', 'focus on tea inventory');
+  await vi.waitFor(() => expect(world.messages.find(entry => entry.replyTo === message.id)).toBeDefined());
+  const notice = world.messages.find(entry => entry.replyTo === message.id)!;
+  expect(await world.click('stranger', notice.id, 'steer')).toContain('only the person who sent this message');
+  if (mode !== 'queue') {
+    expect(await world.click('op', notice.id, 'steer')).toContain('steering the running turn');
+    expect(await world.click('op', notice.id, 'steer')).toContain('already steering');
+  }
+  release();
+  await vi.waitFor(() => expect(world.screen('dm-op')).toContain('updated answer'), { timeout: 15_000 });
+  expect(calls).toHaveLength(2);
+  const steer = mode === 'steer';
+  expect(calls[1]).toContain(steer ? '[steer] the user added: focus on tea inventory' : 'focus on tea inventory');
+  if (!steer) expect(calls[1]).not.toContain('[steer]');
+  expect(world.screen('dm-op').includes('initial answer')).toBe(!steer);
+  expect(notice.components).toEqual([]);
+  expect(notice.content).toBe(steer ? 'steered the running turn.' : 'queued as your next message.');
+  const history = () => HistoryStore.at(join(f.cwd, 'discord')).load('dm:dm-op');
+  await vi.waitFor(() => expect(history()).toHaveLength(steer ? 1 : 2));
+  expect(history().at(-1)?.user).toContain('focus on tea inventory');
+  expect(world.warnings).toEqual([]);
+}, 30_000);
+
+it('uses the live browser for /preview and opens a fresh workspace page when named', { timeout: 120_000 }, async ({ skip }) => {
+  const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
+  if (!bin) return skip();
+  const f = await models('unused');
+  f.config.webReader = { mode: 'auto', agentBrowserBin: bin };
+  const files = WorkspaceStore.at(join(f.cwd, 'discord'));
+  const key = 'dm:dm-op';
+  const root = files.folder(key), scratch = files.scratch(key);
+  await writeFile(join(root, 'index.html'), '<!doctype html><title>tea</title><body style="background:red">');
+  const policy = new ExecutionPolicy(root, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin, scratch, stateDir: f.config.stateDir, viewer: people.op.id, vision: false });
+  cleanups.push(() => closePage(scratch));
+  await view!.execute('open', { path: '.' });
+  await act!.execute('change', { script: "document.body.style.background='blue'" });
+  const world = new World(join(f.cwd, 'previews'));
+  await service(f, world);
+  await expect(world.slash('op', '/preview')).resolves.toContain('page-preview.webp');
+  await expect(world.slash('op', '/preview index.html')).resolves.toContain('preview.png');
+  const colors: number[][] = [];
+  const { createCanvas, loadImage } = await canvasLibrary();
+  for (const message of world.messages) {
+    const image = await loadImage(await readFile(message.files[0]!.path));
+    const canvas = createCanvas(1, 1), ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    colors.push(Array.from(ctx.getImageData(0, 0, 1, 1).data));
+  }
+  expect(colors[0]?.[2]).toBeGreaterThan(240);
+  expect(colors[1]?.[0]).toBeGreaterThan(240);
+  expect(world.share('op', world.messages[0]!.id)).toContain('/paste');
+  expect(await world.slash('op', '/paste', 'channel')).toContain('page-preview.webp');
+  expect(world.share('op', world.messages[1]!.id)).toContain('/paste');
+  expect(await world.slash('op', '/paste', 'channel')).toContain('preview.png');
+  expect(world.warnings).toEqual([]);
+});
 
 it('shares a whole answer from any of its messages and pastes it, tables and all, in another channel', async () => {
   const f = await models('here it is\n\n| item | a | b |\n|---|---|---|\n| tea | 1 | 2 |\n\nbye');

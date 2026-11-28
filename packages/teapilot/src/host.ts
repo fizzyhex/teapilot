@@ -42,6 +42,7 @@ export interface HostRequest { prompt: string; cwd: string; workload?: Workload;
   scratch?: string;
   /** Steers and stops a person sends while the request runs; a checkpoint's `later` writes here too. */
   steering?: Steering;
+  onPageFrame?: (png: Buffer) => void;
   /** A host notice put before the prompt, such as why the previous request stopped. */
   notice?: string;
   /** Explicit task constraints supplied by a trusted surface; models cannot rewrite them. */
@@ -58,6 +59,7 @@ export interface HostResult {
   taskId?: string;
   /** A bounded replacement for a plan's full text in replayed conversation history. */
   historyText?: string;
+  steers?: string[];
   capability?: string; spentUsd: number; receipts: string[]; attempts: number;
   check?: 'passed' | 'failed'; models?: string[];
   tier?: Tier;
@@ -459,7 +461,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       if (parked && flow?.parked) { flow.save({ ...flow.parked, status: 'resumed' }); flow.parked = undefined; }
       const attempt = (prompt: string, resume: Resume | undefined, carrySkills?: string[]) => runAttempt({
         allowance: recovery.allowance ??= new RequestAllowance({ calls: request.readOnly ? Math.min(config.policy.limits.maxToolCalls, config.policy.limits.planningToolCalls ?? planningCallLimit) : config.policy.limits.maxToolCalls, modelCalls: config.policy.limits.maxTurns * (config.policy.escalation.maxEscalations + 1), timeoutMs: config.policy.limits.attemptTimeoutMs * (config.policy.escalation.maxEscalations + 1), delegations: config.policy.limits.maxJuniorTurns ?? 6 }, task, budgetLimits),
-        workflow: flow, steering, config, skillCatalog, workload, tier, cwd, web: request.authorization ? activePermissions.includes('web.search') : Boolean(request.web), budget, telemetry, recovery, task, taskId: task ? taskId : undefined, readOnly: request.readOnly,
+        workflow: flow, steering, onPageFrame: request.onPageFrame, config, skillCatalog, workload, tier, cwd, web: request.authorization ? activePermissions.includes('web.search') : Boolean(request.web), budget, telemetry, recovery, task, taskId: task ? taskId : undefined, readOnly: request.readOnly,
         mode: request.mode, conversational: request.conversational, side: request.side, casual, authorization: request.authorization, access: request.access, play: request.play, workspace: request.workspace,
         currentRequest: userRequest,
         expectsPlan: request.planAction === 'new' || request.planAction === 'revise',

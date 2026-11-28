@@ -59,7 +59,7 @@ export function percent(quality: number | undefined, fallback: number): number {
 export interface PictureSpec { file: string; rotate: number; flip?: 'horizontal' | 'vertical' | 'both'; filter?: string; width?: number; name: string }
 
 /** Draws `data` rotated, flipped, filtered and scaled into the format `spec.name` names. */
-export async function renderPicture(data: Buffer, spec: PictureSpec): Promise<Buffer> {
+export async function renderPicture(data: Buffer, spec: Omit<PictureSpec, 'file'>): Promise<Buffer> {
   const { createCanvas, loadImage } = await canvasLibrary();
   const image = await loadImage(data);
   const scale = spec.width ? spec.width / image.width : Math.min(1, 1600 / Math.max(image.width, image.height));

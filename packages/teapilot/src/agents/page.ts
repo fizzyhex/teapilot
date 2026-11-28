@@ -27,13 +27,15 @@ export interface PageToolOptions {
   tabKey?: string;
   /** Hears of each file the tools save, so the workspace's list of files keeps up. */
   changed?: () => Promise<unknown>;
+  viewer?: string;
+  onFrame?: (png: Buffer) => void;
   /** Whether pages may make direct (peer-to-peer) connections, kept off private addresses: PAGE_WEBRTC. */
   webrtc?: boolean;
   /** Overrides for tests. */
   run?: Runner; address?: AddressPolicy;
 }
 
-interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string }
+interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string }
 /** One tab per conversation (or root), kept between turns while it is in use and closed when it is not. */
 const tabs = new Map<string, Open>();
 const closing = new Map<string, Promise<void>>();
@@ -273,12 +275,14 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         try { await session.ensure(); }
         catch (error) { return failed(`the browser could not start: ${error instanceof Error ? error.message : String(error)}. if chrome is missing, \`agent-browser install\` downloads one.`); }
         let loaded: Awaited<ReturnType<PageSession['navigate']>>;
+        open.viewer = undefined;
         try { loaded = await session.navigate(url ?? `${session.host.origin}/${local!.split('/').map(encodeURIComponent).join('/')}`, viewport); }
         catch (error) {
           if (!(error instanceof CdpTimeout)) throw error;
           loaded = { error: error.message, ms: 0 };
         }
         if (loaded.error) return failed(`the page did not load: ${loaded.error}.\n${eventLines(session.takeEvents(), session).join('\n')}`.trim());
+        open.viewer = options.viewer;
         if (local !== undefined) noteViewed(open.root, local || 'index.html');
         const title = await session.title();
         report.push(`${title ? `${JSON.stringify(title)} — ` : ''}${session.shortUrl(session.url ?? '')} (${viewport.name} ${viewport.width}×${viewport.height}, loaded in ${loaded.ms} ms${loaded.slow ? ', still loading after 15s' : ''})`);
@@ -331,11 +335,27 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         report.push(...eventLines(session.takeEvents(), session));
         if (!script && !images.length && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
         if (file && (file.video || png)) report.push(await saved(file, png ?? Buffer.alloc(0)));
+        if (options.onFrame && open.viewer === options.viewer && !running.aborted) {
+          const frame = png ?? (!capture ? (await session.screenshot().catch(() => undefined))?.png : undefined);
+          if (frame && !running.aborted) options.onFrame(frame);
+        }
         return { content: [text(report.join('\n')), ...images], details: { url: session.url, ...(!scriptOk || capture && !png) && { outcome: runtimeError } } };
       });
     },
   };
   return [view, act_];
+}
+
+/** Look at the current viewport after earlier tab work finishes, keeping its navigation and inputs intact. */
+export async function previewOpenPage(key: string, viewer: string, operator: boolean): Promise<Buffer | undefined> {
+  const open = tabs.get(key);
+  if (!open) return undefined;
+  return await open.session.exclusive(async () => {
+    if (open.cancel.signal.aborted || !open.session.open || !open.viewer || (open.viewer !== viewer && !operator)) return undefined;
+    keep(open);
+    const { png } = await open.session.screenshot();
+    return open.cancel.signal.aborted ? undefined : png;
+  });
 }
 
 /**
@@ -348,7 +368,7 @@ export async function previewPage(options: Omit<PageToolOptions, 'vision' | 'cha
   try {
     await session.ensure();
     const loaded = await session.navigate(`${session.host.origin}/${page.split('/').map(encodeURIComponent).join('/')}`, viewportOf('desktop')!);
-    if (loaded.error) throw new Error(`the page did not load: ${loaded.error}`);
+    if (loaded.error) throw new Error(`page failed to load: ${loaded.error}`);
     const events = session.takeEvents();
     const count = (n: number, what: string) => n ? [`${n} ${what}${n === 1 ? '' : 's'}`] : [];
     return { png: (await session.screenshot()).png, title: await session.title(), problems: [...count(events.errors.length, 'js error'), ...count(events.failed.length, 'failed request')] };

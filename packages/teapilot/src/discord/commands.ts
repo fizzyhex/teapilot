@@ -110,8 +110,8 @@ export const commandDefinitions: CommandDefinition[] = [
     ],
     ...everywhere,
   },
-  { name: previewCommand, description: 'Show the web page this conversation made, with a link to open it', options: [
-    { type: 3, name: pageOption, description: 'A page in the workspace (default: the one teapilot last looked at, or index.html)', required: false },
+  { name: previewCommand, description: 'Show the current browser tab or a web page in the workspace', options: [
+    { type: 3, name: pageOption, description: 'A workspace page to open with a link', required: false },
   ], ...everywhere },
   { name: 'new', description: 'Clear the conversation and the workspace', ...everywhere },
   { name: 'stop', description: 'Cancel the running turn', ...everywhere },

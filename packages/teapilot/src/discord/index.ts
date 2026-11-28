@@ -33,7 +33,8 @@ import { StatusPresence } from './presence.js';
 import { configureDiscord, discordStatus, removeDiscord } from './setup.js';
 import { readDiscordSettings, type DiscordSettings } from './settings.js';
 import { SkillStore } from '../skills/store.js';
-import { closePage, closePages, previewPage } from '../agents/page.js';
+import { closePage, closePages, previewOpenPage, previewPage } from '../agents/page.js';
+import { encodePagePreview, pagePreviewName } from './page-preview.js';
 import { ExecutionPolicy } from '../execution/policy.js';
 import { locateAgentBrowser } from '../web/agent-browser.js';
 import { lastViewed } from '../web/page/viewed.js';
@@ -196,19 +197,35 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     if (!viewed || viewed.at <= since || !browserHost) return;
     for (const posted of trail) browserHost.bindSiteMessage(posted.id, historyKey, viewed.path);
   };
-  /** /preview: a screenshot of a page in the conversation's workspace, posted with a button for a live link to it. */
+  /** /preview uses the open tab by default, with a workspace page as the fallback. */
   const previewSite = async (command: GatewayCommand, key: string, asked?: string) => {
+    const scratch = files.scratch(key);
+    if (!asked) {
+      const data = await previewOpenPage(scratch, command.authorId, access.roleOf(command.authorId) === 'operator')
+        .then(frame => frame && encodePagePreview(frame))
+        .catch(error => { log(`${key}: current page preview failed: ${error}`); return undefined; });
+      if (data && allowed(command.authorId)) {
+        const content = '-# current browser page';
+        const image = { name: pagePreviewName, data };
+        const id = await command.preview(content, image, false);
+        if (id) clipboard.keep([{ id, message: { content, files: [image], source: content } }]);
+        return;
+      }
+    }
     const bin = await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin);
     if (!bin) { await command.respond('previews need agent-browser and chrome. `teapilot setup` can install agent-browser.'); return; }
     const page = (asked ?? lastViewed(files.folder(key))?.path ?? 'index.html').replace(/\\/g, '/').replace(/^\.?\/+/, '').replace(/\/+$/, '') || 'index.html';
     const found = [page, `${page}/index.html`].find(name => files.safePath(key, name));
     if (!found) { await command.respond(`no page \`${page}\` in this conversation's workspace. ask teapilot to make one, or name it: /preview page:site/index.html`); return; }
-    const scratch = files.scratch(key);
     try {
       const shot = await previewPage({ policy: new ExecutionPolicy(files.folder(key), config, async () => false, undefined, scratch, true), bin, stateDir: config.stateDir, scratch }, found);
       const text = `**${shot.title || found}**${shot.title ? ` · \`${found}\`` : ''}${shot.problems.length ? `\n-# ${shot.problems.join(', ')}` : ''}`;
-      const id = await command.preview(text, { name: 'preview.png', data: shot.png }, Boolean(browserHost));
-      if (id) browserHost?.bindSiteMessage(id, key, found);
+      const image = { name: 'preview.png', data: shot.png };
+      const id = await command.preview(text, image, Boolean(browserHost));
+      if (id) {
+        clipboard.keep([{ id, message: { content: text, files: [image], source: text } }]);
+        browserHost?.bindSiteMessage(id, key, found);
+      }
     } catch (error) {
       log(`${key}: preview failed: ${error instanceof Error ? error.message : String(error)}`);
       await command.respond(`couldn't preview \`${found}\`: ${error instanceof Error ? error.message : 'the browser failed'}.`);
@@ -239,6 +256,10 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       run: runTurn,
       onTurnEnd: options.onTurnEnd,
       onAnswer: trail => { clipboard.keep(trail); bindViewedPage(historyKey, trail); },
+      onPagePreview: (id, preview, mayShare) => {
+        if (channelId) preview.rememberSource(channelId, id);
+        clipboard.keepPreview(id, preview, mayShare);
+      },
       extension: teachat && headlessTeachat(teachat, key),
       skills: {
         preferences: userId => skillStore.effective({ conversation: historyKey.startsWith('btw:') ? undefined : historyKey, userId, operator: !!userId && access.roleOf(userId) === 'operator' }),
@@ -306,7 +327,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       prompt = [prompt, notes].filter(Boolean).join('\n\n');
     }
     log(`${key} @${message.authorName}: ${message.content.split('\n')[0]!.slice(0, 80)}`);
-    (await open(key, transport, { channelId })).push(prompt, { sender: message.authorId, senderName: message.authorName });
+    (await open(key, transport, { channelId })).push(prompt, { sender: message.authorId, senderName: message.authorName, queueNotice: () => message.replyTransport().queueNotice });
   };
   /** Offers to clear a workspace the conversation kept, after /convo clear. */
   const offerClearFiles = async (command: GatewayCommand, workspace: string, done: string) => {
@@ -422,7 +443,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       if ('note' in view) await command.respond(view.note); else await command.browse(view.text, browser, view.dir, key);
       return;
     }
-    // A preview works on the workspace alone, so it runs whether or not the conversation is answering.
+    // A preview can run while teapilot is answering.
     const preview = key && /^\/preview(?:\s+([\s\S]+))?$/i.exec(command.text.trim());
     if (preview) { await previewSite(command, key, preview[1]?.trim()); return; }
     if (command.text === '/convo grants') {
@@ -554,8 +575,9 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const content = await prompt(key);
     const conversation = await open(key, transport, { channelId, setup: reply.setup });
     // Switching to Code mode asks for access, which yolo approves as well.
-    if (running) for (const command of setupCommands(reply.setup)) conversation.push(command, { sender: reply.authorId, senderName: reply.authorName, yolo: reply.yolo });
-    conversation.push(content, from);
+    const commands = running ? setupCommands(reply.setup) : [];
+    for (const command of commands) conversation.push(command, { sender: reply.authorId, senderName: reply.authorName, yolo: reply.yolo });
+    conversation.push(content, { ...from, queueNotice: commands.length ? undefined : () => transport.queueNotice });
   };
   const failed = (what: string) => (error: unknown) => log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`);
   const gateway = await connect(settings, {

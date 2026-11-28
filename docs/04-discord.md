@@ -65,11 +65,11 @@ All the [session commands](02-commands.md#interactive-use) work, except:
 - `/btw` at the start of a message asks a side question. The answer is public in a message, and only visible to you through `/prompt` or `/reply`, with a menu to post it as is, compactly behind a button, or summarised.
 - `/plan` at the start of a message asks for an implementation plan, and `/rfc` for a design proposal. Nothing is changed until you say "go ahead". A plan arrives as an embed with buttons to approve it, assign juniors, or request a change; the embed updates as the plan is refined.
 
-Messages sent during a turn are queued as your next message. Long answers are split across messages.
+Messages sent during a turn are queued as your next message. If you're already the person teapilot is answering, press **Steer** on the queue reply to send that message to the running turn at its next model call. Long answers are split across messages.
 
 Files you attach to a message (up to 5, 10 MB each) stay in the conversation's workspace. There teapilot runs sandboxed commands (ffmpeg, ImageMagick, pandoc, yt-dlp, Python with Pillow and numpy, Node) to convert or edit them, can run an attached app, and sends files back as attachments. Installing a package asks an operator first. `teapilot doctor` shows whether the sandbox is ready and offers to install pandoc and the Python packages. Files on messages answered through the Reply menu are ignored.
 
-When agent-browser is installed (`teapilot setup` offers it), teapilot checks web pages it builds in a real browser. `/preview` posts a screenshot of the page it last looked at, or of `page:` another one, with an **open site** button. That button, or **Apps → Open In Browser** on an answer that checked a page, gives you a private link to the live page for 12 hours. It needs the same setup as [browser play](#playing-in-a-browser).
+When agent-browser is installed (`teapilot setup` offers it), teapilot checks web pages in a real browser. **Preview Page** on the status card updates one silent screenshot message as page actions finish. Use **Apps → Share** on that message and `/paste` in another channel to follow the same live updates there. `/preview` takes a shareable snapshot of the open tab, or opens a workspace page if the tab is unavailable. Use `page:` to choose a workspace page. Workspace previews can include an **open site** button. That button, or **Apps → Open In Browser** on an answer that checked a page, gives you a private link to the live page for 12 hours with the same setup as [browser play](#playing-in-a-browser).
 
 ## Interactive apps
 

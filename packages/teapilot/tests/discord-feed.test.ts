@@ -56,13 +56,16 @@ it('pauses a running card before its interaction expires, holds what the turn se
   // The turn carries on: its card changes and its answer arrive while nothing can reach Discord.
   await vi.advanceTimersByTimeAsync(5 * 60_000);
   await feed.showCard('still working', 'still working (paused)', card);
-  const answer = await feed.post('the answer');
+  const onPosted = vi.fn();
+  const answer = await feed.post('the answer', onPosted);
+  expect(onPosted).not.toHaveBeenCalled();
   await feed.revise(answer, 'the final answer');
   await feed.showCard('done', undefined, card);
   expect(messages.get(card)).toBe('working (paused)');
   expect(sent).toEqual(['working']);
 
   await feed.resume(webhook('click', 60_000, messages, sent));
+  expect(onPosted).toHaveBeenCalledExactlyOnceWith('click-1');
   expect(sent).toEqual(['working', 'the final answer']);
   expect(messages.get(card)).toBe('done');
   expect(feed.live).toBe(true);

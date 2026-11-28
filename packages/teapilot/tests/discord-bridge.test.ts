@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Message as AnswerMessage } from 'pretty-send';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -9,8 +9,10 @@ import { grantControls } from '../src/discord/grants-panel.js';
 import type { HostResult } from '../src/host.js';
 import { WorkspaceStore } from '../src/workspace/store.js';
 import { fixture } from './helpers.js';
-import { World } from '../scripts/discord-sim/world.js';
+import { people, World } from '../scripts/discord-sim/world.js';
 import { TurnEvents } from '../scripts/discord-sim/turn-events.js';
+import { canvasLibrary, sniffImage } from '../src/discord/images.js';
+import { Clipboard } from '../src/discord/share.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -72,6 +74,82 @@ it('runs a turn per message, posts the redacted answer, then collapses the statu
   // Stop goes with the turn; Details stays.
   expect(cards[0]!.controls.stop).toBe(true);
   expect(cards.at(-1)!.controls.stop).toBe(false);
+});
+
+it('shares a live page preview and replaces one silent WebP per channel with the latest capture', async () => {
+  const f = await fixture(); cleanups.push(f.cleanup);
+  const world = new World(join(f.cwd, 'previews'));
+  const clipboard = new Clipboard({ keep: () => 'unused' });
+  await world.connect({ token: 'simulated', allowedUserIds: [people.op.id], channelIds: [], root: f.cwd, startMode: 'ask' }, {
+    message: vi.fn(), command: vi.fn(), reply: vi.fn(), component: vi.fn(),
+    share: (_channel, id, user) => clipboard.copyAnswer(user.id, id), paste: id => clipboard.paste(id),
+    asides: { keep: vi.fn(), find: vi.fn(), summarise: vi.fn() },
+  }, vi.fn());
+  const transport = world.transport(world.channel('channel'));
+  const { createCanvas, loadImage } = await canvasLibrary();
+  const frame = async (color: string) => {
+    const canvas = createCanvas(8, 8);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 8, 8);
+    return canvas.encode('png');
+  };
+  const red = await frame('red'), green = await frame('green'), blue = await frame('blue');
+  let capture: Parameters<ConversationOptions['run']>[0]['onPageFrame'];
+  let finish!: () => void;
+  const running = new Promise<void>(resolve => { finish = resolve; });
+  const roles = { ...access, roleOf: (id: string) => id === people.op.id ? 'operator' : undefined } as AccessStore;
+  const { chat } = conversation({ transport, access: roles, progressIntervalMs: 0,
+    onPagePreview: (id, preview, mayShare) => {
+      preview.rememberSource(world.channel('channel').id, id);
+      clipboard.keepPreview(id, preview, mayShare);
+    }, run: async (request, dependencies) => {
+    dependencies.onEvent?.({ type: 'tool_execution_start', tool: 'page_act' });
+    capture = request.onPageFrame;
+    capture?.(red);
+    await running;
+    return result;
+  } });
+  cleanups.push(async () => finish());
+  chat.push('check the web page', { sender: people.op.id });
+  await vi.waitFor(() => expect(world.screen('channel')).toContain('[Preview Page]'));
+  const card = world.messages[0]!;
+  expect(world.messages).toHaveLength(1);
+  expect(await world.click('stranger', card.id, 'preview')).toContain('only the person who asked');
+  expect(await world.click('op', card.id, 'preview')).toContain('page preview on');
+  const previews = () => world.messages.filter(message => message.content === '-# page preview');
+  await vi.waitFor(() => expect(previews()).toHaveLength(1));
+  const preview = previews()[0]!;
+  expect(preview.flags).toBe(1 << 12);
+  expect(world.share('stranger', preview.id)).toContain('only the person who asked');
+  expect(world.share('op', preview.id)).toContain('share this preview and its updates');
+  expect(await world.slash('op', '/paste', 'channel')).toContain('this preview is already here');
+  expect(await world.slash('op', '/paste')).toContain('page-preview.webp');
+  const shared = previews()[1]!;
+  expect(shared.channel.name).toBe('dm-op');
+  expect(shared.flags).toBe(1 << 12);
+  expect(world.share('op', shared.id)).toContain('share this preview and its updates');
+  expect(await world.slash('op', '/paste')).toContain('this preview is already here');
+  expect(await world.click('op', card.id, 'preview')).toContain('page preview paused');
+  capture!(green);
+  expect(shared.edits).toBe(0);
+  expect(await world.click('op', card.id, 'preview')).toContain('page preview on');
+  capture!(blue);
+  await vi.waitFor(() => expect(shared.edits).toBe(1), { timeout: 5000 });
+  finish();
+  await vi.waitFor(() => expect(world.screen('channel')).toContain('Result: completed'));
+  expect(previews()).toEqual([preview, shared]);
+  for (const message of previews()) {
+    expect(message.edits).toBe(1);
+    expect(message.files.map(file => file.name)).toEqual(['page-preview.webp']);
+    const data = await readFile(message.files[0]!.path);
+    expect(sniffImage(data)).toBe('image/webp');
+    const canvas = createCanvas(8, 8), ctx = canvas.getContext('2d');
+    ctx.drawImage(await loadImage(data), 0, 0);
+    expect(ctx.getImageData(0, 0, 1, 1).data[2]).toBeGreaterThan(240);
+  }
+  expect(world.render(card)).not.toContain('[Preview Page]');
+  expect(world.warnings).toEqual([]);
 });
 
 it('signals simulator completion for a casual reply only after its lines are delivered', async () => {

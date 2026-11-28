@@ -297,7 +297,8 @@ export async function runSession(options: {
     lastModel = result.models?.at(-1) ?? lastModel;
     if (result.tier && result.tier !== 'fast') relatedTier = result.tier;
     if (!result.success) exitCode = 2;
-    const user = (notice ? `${notice}\n\n` : '') + (proposal ? `/${proposal.kind} ${proposal.idea}` : prompt) + (correction ? `\nUser correction:\n${correction}` : '');
+    const user = (notice ? `${notice}\n\n` : '') + (proposal ? `/${proposal.kind} ${proposal.idea}` : prompt) + (correction ? `\nUser correction:\n${correction}` : '')
+      + (result.steers?.length ? `\n\nUser directions during the turn:\n${result.steers.join('\n')}` : '');
     // A failed turn's text is the host's diagnostic, and anything the host writes as the reply reads as the model's
     // own words, which it then copies. The turn keeps only what the model said; the next one opens with a notice.
     const assistant = result.success ? result.historyText ?? result.text : result.reply ?? '';

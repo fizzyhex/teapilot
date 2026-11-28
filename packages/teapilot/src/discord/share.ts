@@ -1,5 +1,6 @@
 import type { Message } from 'pretty-send';
 import { escapeMarkdown } from './render.js';
+import type { SharedPagePreview } from './page-preview.js';
 
 /** Starts the custom id of a pasted answer's expand button: `teapilot-paste:<id>:expand`, the id in the paste store. */
 export const expandPrefix = 'teapilot-paste:';
@@ -13,10 +14,11 @@ const keepLimit = 500;
 
 /** One message of an answer as it reached Discord: plain text, or a pretty-send layout. */
 export interface Posted { id: string; message: Message }
-/** What /paste does: tell the paster `note` alone, move the app `playId` here, or post `messages`. */
-export type Paste = { note: string } | { playId: string } | { messages: Message[] };
+type PreviewClip = { preview: SharedPagePreview; mayShare(userId: string): boolean };
+/** What /paste posts or reports in the destination. */
+export type Paste = { note: string } | { playId: string } | { messages: Message[] } | { preview: SharedPagePreview; remember(id: string): void };
 /** `stored` is the answer's id in the paste store, once it has been pasted compactly. */
-type Clip = { playId: string } | { messages: Message[]; stored?: string };
+type Clip = { playId: string } | { messages: Message[]; stored?: string } | PreviewClip;
 
 const floods = (messages: Message[]) => {
   const text = messages.map(message => message.source).join('\n');
@@ -35,6 +37,7 @@ const preview = (messages: Message[]) => {
 export class Clipboard {
   /** Each answer's messages, by the id of every one of them. */
   private readonly trails = new Map<string, Message[]>();
+  private readonly previews = new Map<string, PreviewClip>();
   private readonly clips = new Map<string, Clip>();
   constructor(private readonly store: { keep(messages: Message[]): string }) {}
 
@@ -44,8 +47,18 @@ export class Clipboard {
     for (const { id } of trail) this.remember(this.trails, id, messages);
   }
 
+  keepPreview(id: string, preview: SharedPagePreview, mayShare: PreviewClip['mayShare']): void {
+    this.remember(this.previews, id, { preview, mayShare });
+  }
+
   /** Returns the note the sharer sees. */
   copyAnswer(userId: string, messageId: string): string {
+    const preview = this.previews.get(messageId);
+    if (preview) {
+      if (!preview.mayShare(userId)) return 'only the person who asked, or an operator, can share this live preview.';
+      this.remember(this.clips, userId, preview);
+      return 'copied! use `/paste` in another channel to share this preview and its updates.';
+    }
     const messages = this.trails.get(messageId);
     if (!messages) return 'this can\'t be shared: only teapilot\'s recent answers and games can.';
     this.remember(this.clips, userId, { messages });
@@ -61,6 +74,9 @@ export class Clipboard {
     const clip = this.clips.get(userId);
     if (!clip) return { note: emptyClipboard };
     if ('playId' in clip) return { playId: clip.playId };
+    if ('preview' in clip) return clip.mayShare(userId)
+      ? { preview: clip.preview, remember: id => this.remember(this.previews, id, clip) }
+      : { note: 'you can no longer share this live preview.' };
     if (!floods(clip.messages)) return { messages: clip.messages };
     clip.stored ??= this.store.keep(clip.messages);
     return { messages: [{
