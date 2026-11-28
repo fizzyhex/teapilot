@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
+import { closePage } from './agents/page.js';
 import type { HostRequest, HostResult } from './host.js';
 import { prepareConversation, type ConversationTurn } from './integration/events.js';
 import type { ChatPromptState } from './composer.js';
@@ -184,6 +185,7 @@ export async function runSession(options: {
   const clearConvo = async () => {
     history = []; options.onHistory?.(history); correction = undefined; relatedTier = undefined; tier = 'auto';
     taskId = randomUUID();
+    await closePage(options.workspace?.scratch() ?? options.request.scratch ?? sessionId);
     await extension?.reset?.(); await files?.clearScratch();
   };
   while (!options.request.signal?.aborted) {

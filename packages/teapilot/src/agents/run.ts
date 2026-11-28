@@ -75,6 +75,7 @@ export interface AttemptInput {
   webController?: WebController;
   /** The session's scratchpad folder (workspace/scratch.ts): the agent's own working files, never the project's. */
   scratch?: string;
+  browserKey?: string;
   /** What a person sends while the request runs (agents/steering.ts); only the instructor reads it. */
   steering?: Steering;
   /** A reasoning level in place of the tier's, as a junior's type may ask for (agents/delegate.ts juniorProfile). */
@@ -306,7 +307,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     // A browser for the pages the session's files make, served from the same root its file tools work in.
     const pagePolicy = ownFiles ? ownPolicy : repository ? policy : undefined;
     const browser = pagePolicy && model.toolCalling && !input.side ? await locateAgentBrowser(config.stateDir, config.webReader?.agentBrowserBin) : undefined;
-    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc }));
+    if (pagePolicy && browser) setup.tools.push(...pageTools({ policy: pagePolicy, bin: browser, stateDir: config.stateDir, vision: model.vision, scratch: scratchFolder, tabKey: input.junior ? input.scratch : input.browserKey, changed: ownFiles ? reconcile : undefined, webrtc: config.page?.webrtc }));
     if (scratch && model.toolCalling) setup.systemPrompt += '\n' + scratchPrompt(scratch, ownFiles && workspaceFolder !== undefined && within(workspaceFolder, scratch.folder));
     if (config.test?.fixture && model.toolCalling) setup.tools.push(fixtureTool(config.test.fixture, () => telemetry.event('fixture_invocation', { tool: config.test!.fixture!.name, attempt: input.attempt ?? 0 })));
     if (task && model.toolCalling && !input.side && !input.casual) setup.tools.push(...taskTools(task, actor));
@@ -820,7 +821,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         await telemetry.event('test_forced_retry', { tool: toolCall.name, toolCallId: toolCall.id });
       }
       const data = args as { path?: string; command?: string; url?: string };
-      const paging = evidence.observePaging(toolCall.name, args, isError, nearCompaction, actor.name);
+      const paging = evidence.observePaging(toolCall.name, args, isError, actor.name);
       // Tools normalize args.path to an absolute path before executing; keep that
       // for evidence (unambiguous for the model's continuation) but show relative
       // paths in the per-call trail, matching how a person names files here.
@@ -943,7 +944,6 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         else if (typeof args.path === 'string') detail = { path: shownPath(args.path) };
       } else {
         const state = settled.get(event.toolCallId); settled.delete(event.toolCallId);
-        if (!state) evidence.refuse();
         detail = { ...toolDetails.get(event.toolCallId), ...(state !== 'ran' ? { refused: true } : {}) }; toolDetails.delete(event.toolCallId);
       }
       const result = event.type === 'tool_execution_end' && event.toolName.startsWith('play_') ? JSON.stringify(event.result?.content?.[0]?.text ?? '').slice(1, 401) : undefined;

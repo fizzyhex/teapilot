@@ -223,12 +223,12 @@ describe('web controller', () => {
 });
 
 describe('agent integration', () => {
-  it('withdraws web_read when reads repeat or the budget is spent', () => {
+  it('warns about repeated web reads and withdraws web_read when its budget is spent', () => {
     const evidence = new Evidence({ maxEscalations: 3, consecutiveFailures: 2, repeatedToolCalls: 3 });
     for (let index = 0; index < 3; index++) evidence.observe('web_read', { url: 'https://a.example/' }, false, 'Source: same');
     expect(evidence.warning).toContain('Repeated reads');
     evidence.observe('web_read', { url: 'https://a.example/' }, false, 'Source: same');
-    expect(evidence.readsExhausted).toBe(true);
+    expect(evidence.readsExhausted).toBe(false);
     expect(evidence.reason).toBeUndefined();
     const spent = new Evidence({ maxEscalations: 3, consecutiveFailures: 2, repeatedToolCalls: 3 });
     spent.observe('web_read', {}, false, `${READS_SPENT}. Answer from what you already have.`);

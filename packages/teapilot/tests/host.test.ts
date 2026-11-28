@@ -310,7 +310,7 @@ describe('real JevRouter SDK + pi loop with mock HTTP providers', () => {
     expect(prompts[1]).toContain('didn\'t approve the action');
   });
 
-  it('stops repeated ineffective reads and enforces a hard turn limit', async () => {
+  it('enforces the hard turn limit during repeated reads', async () => {
     let calls = 0;
     const f = await setup((_body, req, res) => {
       if (req.url === '/jev') jev(res, 'coder.normal');

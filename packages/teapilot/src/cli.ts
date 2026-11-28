@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { configDirectory, isTierPreference, loadConfig, tierPreferences, type Workload } from './config.js';
 import { runHost, type CheckpointView, type HostRequest } from './host.js';
 import { Steering } from './agents/steering.js';
+import { closePages } from './agents/page.js';
 import type { CheckpointDecision } from './agents/checkpoint.js';
 import { casualLines, paceLines } from './casual.js';
 import { runSession } from './chat.js';
@@ -257,7 +258,7 @@ async function main(): Promise<void> {
       const result = await execute(request);
       process.exitCode = result.success ? 0 : 2;
     }
-  } finally { if (skillStateDir) await skillCache(skillStateDir).close(); presentation.close(); ui?.close(); process.removeListener('SIGINT', onInterrupt); process.removeListener('SIGTERM', onInterrupt); }
+  } finally { await closePages(); if (skillStateDir) await skillCache(skillStateDir).close(); presentation.close(); ui?.close(); process.removeListener('SIGINT', onInterrupt); process.removeListener('SIGTERM', onInterrupt); }
 }
 
 async function openTeachat(config: Awaited<ReturnType<typeof loadConfig>>, ui: NonNullable<ReturnType<typeof terminalUI>>, presentation: TerminalPresentation) {

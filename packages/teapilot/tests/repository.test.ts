@@ -56,39 +56,27 @@ it('keeps inspection-loop warnings across attempts and does not clear them for n
   first.observe('write', { path: 'unchanged.txt' }, false, 'no change', undefined, false);
   const resumed = new Evidence(thresholds, [], undefined, recovery);
   resumed.observe('ls', {}, false, 'empty');
-  expect(resumed.reason).toBe('ineffective_calls');
+  expect(resumed.reason).toBeUndefined();
+  expect(resumed.warning).toBeUndefined();
 });
 
-it('counts repeats per context: a fresh context may redo what an earlier one did, but not loop itself', () => {
+it('counts inspection repeats per context for advisory warnings', () => {
   const recovery = new RequestRecovery();
   const thresholds = { repeatedToolCalls: 3, consecutiveFailures: 2, maxEscalations: 2 };
-  const skill = { id: 'gh:fizzyhex/tea-skills::discord-play' };
-  new Evidence(thresholds, [], undefined, recovery, false, 'instructor#0').observe('skill', skill, false, 'loaded');
-  new Evidence(thresholds, [], undefined, recovery, false, 'junior-alfa#1').observe('skill', skill, false, 'loaded');
+  const read = { path: 'guide.txt' };
+  new Evidence(thresholds, [], undefined, recovery, false, 'instructor#0').observe('read', read, false, 'contents');
+  new Evidence(thresholds, [], undefined, recovery, false, 'junior-alfa#1').observe('read', read, false, 'contents');
   const second = new Evidence(thresholds, [], undefined, recovery, false, 'junior-alfa#2');
-  second.observe('skill', skill, false, 'loaded');
+  second.observe('read', read, false, 'contents');
+  expect(second.warning).toBeUndefined();
+  second.observe('read', read, false, 'contents');
+  second.observe('read', read, false, 'contents');
+  expect(second.warning).toContain('Repeated inspection');
   expect(second.reason).toBeUndefined();
-  second.observe('skill', skill, false, 'loaded');
-  second.observe('skill', skill, false, 'loaded');
-  expect(second.reason).toBe('ineffective_calls');
   // A checkpoint's successor starts its own count; an escalation in the same generation does not.
   const successor = new Evidence(thresholds, [], undefined, recovery, false, 'instructor#1');
-  successor.observe('skill', skill, false, 'loaded');
-  expect(successor.reason).toBeUndefined();
-});
-
-it('gives each attempt its own warning for a streak of refused calls', () => {
-  const recovery = new RequestRecovery();
-  const thresholds = { repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 };
-  const first = new Evidence(thresholds, [], undefined, recovery);
-  first.refuse(); first.refuse();
-  expect(first).toMatchObject({ answerNow: true, reason: undefined });
-  first.refuse(); first.refuse();
-  expect(first.reason).toBe('ineffective_calls');
-  // The next attempt may be offered other tools, such as search withdrawn: its first streak is warned, not ended.
-  const next = new Evidence(thresholds, [], undefined, recovery);
-  next.refuse(); next.refuse();
-  expect(next).toMatchObject({ answerNow: true, reason: undefined });
+  successor.observe('read', read, false, 'contents');
+  expect(successor.warning).toBeUndefined();
 });
 
 it('keeps repeated failures request-wide, and lets an edit in one context clear stale reads in another', () => {
@@ -209,18 +197,18 @@ it('gives repeated equivalent inspection one recovery opportunity and invalidate
   expect(evidence.reason).toBeUndefined();
   expect(evidence.warning).toContain('Change approach');
   evidence.observe('ls', { limit: 200 }, false, 'empty');
-  expect(evidence.reason).toBe('ineffective_calls');
+  expect(evidence.reason).toBeUndefined();
   // discord.play calls carry their code in the reply, so the same arguments with new results are progress.
   const play = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 });
   play.observe('play_start', { title: 'Game' }, false, 'App problem: syntax');
   play.observe('play_start', { title: 'Game' }, false, 'App problem: duplicate id');
   expect(play.reason).toBeUndefined();
   play.observe('play_start', { title: 'Game' }, false, 'App problem: duplicate id');
-  // A live app is worth answering about: tools are withdrawn first, and only a further repeat ends the attempt.
+  expect(play.warning).toContain('same app result');
   expect(play.reason).toBeUndefined();
-  expect(play.answerNow).toBe(true);
+  expect(play.answerNow).toBe(false);
   play.observe('play_start', { title: 'Game' }, false, 'App problem: duplicate id');
-  expect(play.reason).toBe('ineffective_calls');
+  expect(play.reason).toBeUndefined();
   const check = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 });
   check.observe('bash', { command: 'npm test' }, false);
   expect(check.lastCheck).toBe('passed');
@@ -234,7 +222,7 @@ it('gives repeated equivalent inspection one recovery opportunity and invalidate
   expect(scratch.reason).toBeUndefined();
   expect(scratch.changedFiles.size).toBe(0);
   scratch.observe('bash', { command: 'python .tmp-scratchpad/fit.py' }, false, 'error');
-  expect(scratch.reason).toBe('ineffective_calls');
+  expect(scratch.reason).toBeUndefined();
 });
 
 it('stops on the same error repeating, whatever the arguments, until a project edit', () => {
@@ -251,15 +239,15 @@ it('stops on the same error repeating, whatever the arguments, until a project e
   expect(evidence.failedCalls.map(item => item.error)).toEqual(Array(5).fill('npm: command not found'));
 });
 
-it('repeated searches warn, then refuse further searches instead of aborting', () => {
+it('warns about repeated searches without withdrawing search', () => {
   const evidence = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 });
   evidence.observe('web_search', { query: 'a' }, false, 'same results');
   evidence.observe('web_search', { query: 'b' }, false, 'same results');
-  expect(evidence.warning).toContain('Stop searching');
+  expect(evidence.warning).toContain('Repeated searches');
   expect(evidence.searchExhausted).toBe(false);
   evidence.observe('web_search', { query: 'c' }, false, 'same results');
   expect(evidence.reason).toBeUndefined();
-  expect(evidence.searchExhausted).toBe(true);
+  expect(evidence.searchExhausted).toBe(false);
 });
 
 it('keeps search-loop counts across checkpoints despite reordered hits and changed snippets', () => {
@@ -270,29 +258,29 @@ it('keeps search-loop counts across checkpoints despite reordered hits and chang
   first.observe('web_search', { query: 'map' }, false, JSON.stringify(hits), undefined, undefined, 'hash-1');
   const next = new Evidence(thresholds, [], undefined, recovery, false, 'instructor#1');
   next.observe('web_search', { query: 'tile map' }, false, JSON.stringify(hits.toReversed().map(hit => ({ ...hit, snippet: 'updated' }))), undefined, undefined, 'hash-2');
-  expect(next.warning).toContain('Stop searching');
+  expect(next.warning).toContain('Repeated searches');
   next.observe('web_search', { query: 'level map' }, false, JSON.stringify(hits));
-  expect(next.searchExhausted).toBe(true);
+  expect(next.searchExhausted).toBe(false);
   const fresh = new Evidence(thresholds, [], undefined, recovery, false, 'instructor#2');
   fresh.observe('web_search', { query: 'different source' }, false, JSON.stringify([{ url: 'https://example.org/new' }]));
   expect(fresh.warning).toBeUndefined();
 });
 
-it('withdraws identical search queries across checkpoints even when tail results change', () => {
+it('warns about identical search queries across checkpoints even when tail results change', () => {
   const recovery = new RequestRecovery();
   const thresholds = { repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 };
   for (let index = 0; index < 3; index++) {
     const evidence = new Evidence(thresholds, [], undefined, recovery, false, `instructor#${index}`);
     evidence.observe('web_search', { query: index ? ' LEVEL   map ' : 'level map' }, false, JSON.stringify([{ url: `https://example.com/${index}` }]));
-    if (index === 1) expect(evidence.warning).toContain('Stop searching');
-    if (index === 2) expect(evidence.searchExhausted).toBe(true);
+    if (index === 1) expect(evidence.warning).toContain('Repeated searches');
+    expect(evidence.searchExhausted).toBe(false);
   }
 });
 
 it('does not treat fresh saved-output pointers as new inspection evidence', () => {
   const evidence = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 });
   for (let index = 1; index <= 3; index++) evidence.observe('read', { path: 'source.txt' }, false, `same body\nFull output saved to .tmp-scratchpad/read-${index}.txt [artifact a-${index}]`);
-  expect(evidence.reason).toBe('ineffective_calls');
+  expect(evidence.reason).toBeUndefined();
 });
 
 it('uses full-result identity to distinguish changes hidden by an identical preview', () => {
@@ -327,21 +315,19 @@ it('empty-repository coding can inspect and write without a shell approval', asy
   expect(calls).toBe(3);
 });
 
-it('a local inspection loop preserves same-tier recovery and reports its final failure', async () => {
+it('allows repeated inspections before a useful final answer', async () => {
   const f = await setup();
+  let calls = 0;
   const server = await mockServer((_body, req, res) => {
     if (req.url?.endsWith('/models')) res.end('{}');
-    else completion(res, { tool: { name: 'ls', arguments: {} } });
+    else if (++calls <= 5) completion(res, { tool: { name: 'ls', arguments: {} } });
+    else completion(res, { text: 'Done inspecting.' });
   }); cleanup.push(server.close);
   f.config.routingMode = 'direct'; f.config.models.capable.baseUrl = server.url;
   f.config.models.fast.enabled = false;
   const result = await runHost(f.config, { cwd: f.cwd, workload: 'coder', prompt: 'Create Pong' }, { approve: async () => false });
-  // Escalation comes first; once none is left, one fresh agent gets a turn before the request ends.
-  expect(result).toMatchObject({ success: false, status: 'ineffective_calls', attempts: 5 });
-  expect(result.text).toContain('the calls weren’t making progress');
-  expect(result.interruption?.detail).toContain('configured escalation limit reached');
-  expect(result.text).not.toContain('checks');
-  expect(result.text).toContain('ask for a smaller concrete change');
+  expect(result).toMatchObject({ success: true, status: 'completed', attempts: 1, text: 'Done inspecting.' });
+  expect(calls).toBe(6);
 });
 
 it('does not claim a denied shell command executed or changed files', async () => {

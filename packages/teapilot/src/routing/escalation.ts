@@ -5,7 +5,7 @@ import { savedLine } from '../workspace/scratch.js';
 import { RequestRecovery } from '../agents/recovery.js';
 
 /** overthinking: the reply ran out of tokens while still thinking, so a retry thinks less rather than more. */
-export type EscalationReason = 'test_failures' | 'tool_failures' | 'ineffective_calls' | 'unsupported' | 'uncertainty' | 'turn_limit' | 'provider_error' | 'overthinking';
+export type EscalationReason = 'test_failures' | 'tool_failures' | 'unsupported' | 'uncertainty' | 'turn_limit' | 'provider_error' | 'overthinking';
 export const SEARCH_UNAVAILABLE = 'No results: the search engines were unavailable';
 export const READS_SPENT = 'Not read: the page-reading budget for this request is spent';
 // A hard ceiling on consecutive tool failures, independent of the escalation policy's own
@@ -36,15 +36,10 @@ export class Evidence {
   observations: Array<{ tool: string; args?: string; failed: boolean; detail: string; saved?: string }> = [];
   /** Distinct failed calls and the first line of each error, for a later turn to avoid repeating them. */
   failedCalls: Array<{ call: string; error: string }> = [];
-  // Set once a search repeats after its warning: further searches are refused so the model answers instead.
+  // Set when every search engine is unavailable.
   searchExhausted = false;
-  // Set once page reads are spent or keep returning the same page: web_read is withdrawn like search.
+  // Set once the page-read allowance is spent.
   readsExhausted = false;
-  // Calls refused before execution (unknown tool, invalid arguments, host refusal) never reach observe().
-  // A streak of them first withdraws tools so the model answers, then stops the attempt. Both are per attempt: the next
-  // attempt may be offered other tools (search withdrawn, say), so its first streak earns its own warning.
-  refused = 0;
-  private refusalWarned = false;
   answerNow = false;
   /** Why tools are withdrawn when answerNow is set, for the notice that asks for the answer. */
   answerWhy = 'Those calls could not run';
@@ -62,13 +57,8 @@ export class Evidence {
   syncUnresolvedChecks(hostChecks: string[]): void {
     this.unresolvedChecks = new Set([...this.explicitUnresolvedChecks, ...hostChecks]);
   }
-  refuse(): void {
-    if (++this.refused < this.thresholds.repeatedToolCalls) return;
-    if (this.answerNow || this.refusalWarned) this.reason = 'ineffective_calls';
-    else { this.answerNow = true; this.refused = 0; this.refusalWarned = true; }
-  }
   /** Observe sequential paging, not semantic relevance: different slices may still be useful evidence. */
-  observePaging(name: string, args: unknown, failed: boolean, pressure: boolean, actor = 'instructor'): string | undefined {
+  observePaging(name: string, args: unknown, failed: boolean, actor = 'instructor'): string | undefined {
     const data = args as { path?: string; id?: string; url?: string; offset?: number; search?: string };
     const source = name === 'web_read' ? data.url : ['read', 'artifact_read'].includes(name) && !data.search ? data.path ?? data.id : undefined;
     if (failed || !source) { this.recovery.paging.delete(actor); return undefined; }
@@ -77,10 +67,6 @@ export class Evidence {
     const consecutive = previous?.source === source && (name === 'web_read' || offset >= previous.offset);
     const current = { source, offset, count: consecutive ? previous.count + 1 : 1, warned: consecutive ? previous.warned : false };
     this.recovery.paging.set(actor, current);
-    if (current.count >= 6 && current.warned && pressure && this.readOnly) {
-      this.answerNow = true; this.answerWhy = 'continued sequential paging under context pressure';
-      return 'exploration is finished: report source-backed findings and gaps from the evidence already read.';
-    }
     if (current.count >= 4 && !current.warned) {
       current.warned = true;
       return 'you have read several consecutive sections of this source; search for the specific question or report the findings you already have.';
@@ -88,7 +74,7 @@ export class Evidence {
     return undefined;
   }
   observe(name: string, args: unknown, failed: boolean, result?: string, saved?: string, changed?: boolean, identity?: string): void {
-    this.warning = undefined; this.refused = 0; this.refusalWarned = false;
+    this.warning = undefined;
     const data = args as { path?: string; command?: string };
     const asked = args && typeof args === 'object' ? ['command', 'path', 'url', 'query'].map(key => (args as Record<string, unknown>)[key]).find(value => typeof value === 'string') as string | undefined : undefined;
     this.observations.push({ tool: name, ...(asked ? { args: asked.slice(0, 200) } : {}), failed, detail: (result ?? '').slice(0, 700), ...(saved ? { saved } : {}) });
@@ -148,7 +134,7 @@ export class Evidence {
     // caller varies query spelling or optional arguments. Never normalize shell grammar.
     // discord.play tools read the app from the reply, so equal arguments often carry new code: only an equal result repeats.
     const play = name.startsWith('play_');
-    const byResult = inspection || play;
+    if (!inspection && (!play || failed)) return;
     // Fresh handles are storage metadata, not progress. A full result/image identity distinguishes changes hidden by a preview.
     let observed = identity ?? result?.replace(savedLine, '').trim();
     // Search ranking/snippet churn is not new evidence. Fresh contexts can reread files, but should not buy
@@ -159,8 +145,7 @@ export class Evidence {
         if (Array.isArray(hits) && hits.length && hits.every(hit => typeof hit.url === 'string')) observed = JSON.stringify([...new Set(hits.map(hit => hit.url))].sort());
       } catch { /* non-JSON search replies still use their complete identity */ }
     }
-    let signature = `${name}:${['read', 'edit', 'write'].includes(name) ? data.path ?? '' : ''}:${createHash('sha256').update(JSON.stringify(byResult && observed !== undefined ? [name, observed] : [name, args])).digest('hex')}${this.context && !search ? `:${this.context}` : ''}`;
-    if (name === 'bash') this.recovery.commands.set(signature, String(data.command ?? ''));
+    let signature = `${name}:${name === 'read' ? data.path ?? '' : ''}:${createHash('sha256').update(JSON.stringify([name, observed ?? args])).digest('hex')}${this.context && !search ? `:${this.context}` : ''}`;
     let count = (this.recovery.repeated.get(signature) ?? 0) + 1;
     this.recovery.repeated.set(signature, count);
     // The same query in one request is not a new research strategy, even when an engine shuffles its tail hits.
@@ -171,24 +156,13 @@ export class Evidence {
       this.recovery.repeated.set(key, repeated);
       if (repeated >= count) { signature = key; count = repeated; }
     }
-    if (count >= this.thresholds.repeatedToolCalls) {
-      if (inspection && !this.recovery.inspectionWarnings.has(signature)) {
-        this.recovery.inspectionWarnings.add(signature);
-        this.warning = search
-          ? 'Repeated searches produced no new evidence. Stop searching now and answer from the results already found, clearly stating any gaps. Further searches will be refused.'
-          : reading
-          ? 'Repeated reads returned the same page. Stop reading it again and answer from what you have, clearly stating any gaps. Further repeats withdraw web_read.'
-          : this.readOnly ? 'Repeated inspection added no evidence; finish the proposal from verified sources, stating missing evidence. Further repeats withdraw tools for a synthesis turn.'
-          : 'Repeated inspection produced no new evidence. Change approach now: use the information already found [*clearly* stating knowledge gaps!], narrow the search, or create the requested files if the repository is empty. Another repeated inspection will stop this attempt.';
-      } else if (search) this.searchExhausted = true;
-      else if (reading) this.readsExhausted = true;
-      else if (inspection && this.readOnly) {
-        this.answerNow = true;
-        this.answerWhy = 'repeated inspection added no evidence to this read-only request';
-      }
-      // An app is shown to people as it goes, so a stuck attempt answers about what is live rather than starting over.
-      else if (play && !this.answerNow) { this.answerNow = true; this.answerWhy = 'Those calls keep giving the same result'; }
-      else this.reason ??= 'ineffective_calls';
+    if (count >= this.thresholds.repeatedToolCalls && !this.recovery.inspectionWarnings.has(signature)) {
+      this.recovery.inspectionWarnings.add(signature);
+      this.warning = search ? 'Repeated searches returned the same results. Try a different query or use the evidence already found.'
+        : reading ? 'Repeated reads returned the same page. Look for a different source if you need more evidence.'
+        : play ? 'Repeated calls returned the same app result. Check the current state before repeating them.'
+        : this.readOnly ? 'Repeated inspection added no evidence. Use verified sources and state any gaps.'
+        : 'Repeated inspection produced no new evidence. Change approach or use the information already found.';
     }
   }
 }

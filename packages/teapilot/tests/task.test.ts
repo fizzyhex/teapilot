@@ -847,17 +847,20 @@ it('keeps user amendments distinct from the objective and marks earlier reported
   expect(reopened.snapshot().currentRequest).toBe(state.currentRequest);
 });
 
-it('gives a read-only model a final synthesis turn after repetitive inspection', async () => {
+it('lets a read-only model keep inspecting after an advisory repeat warning', async () => {
   let requests = 0;
+  let canRead = false;
   const f = await attempt((body, _req, res) => {
     requests++;
-    completion(res, body.tools?.some((tool: any) => tool.function?.name === 'read')
+    canRead = body.tools?.some((tool: any) => tool.function?.name === 'read');
+    completion(res, requests <= 5 && canRead
       ? { tool: { name: 'read', arguments: { path: 'current.txt' } } } : { text: '<plan>known evidence; reference unavailable</plan>' });
   });
   await writeFile(join(f.scratch, 'current.txt'), 'current observation');
   f.config.policy.escalation.repeatedToolCalls = 2;
   const result = await runAttempt({ ...f, tier: 'normal', workload: 'ask', web: false, approve: async () => true, prompt: 'give a plan only', task: f.task, readOnly: true });
   expect(result.success, JSON.stringify(result)).toBe(true);
-  expect(result.text).toContain('<plan>'); expect(requests).toBe(4);
-  expect(result.toolCalls).toBe(3);
+  expect(result.text).toContain('<plan>'); expect(requests).toBe(6);
+  expect(result.toolCalls).toBe(5);
+  expect(canRead).toBe(true);
 });

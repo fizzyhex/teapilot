@@ -3,6 +3,11 @@ import { canvasLibrary, encode } from '../discord/images.js';
 import { IMAGE_MAX_BYTES, IMAGE_SIDE } from '../inference/context.js';
 import type { WorkspaceStore } from './store.js';
 
+export function modelImageSize(width: number, height: number): { width: number; height: number } {
+  const scale = Math.min(1, IMAGE_SIDE / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
 /**
  * A picture as a model is sent it: at most IMAGE_SIDE pixels a side (a model reads in patches, so a larger picture costs
  * more and is no clearer) and IMAGE_MAX_BYTES, in a format every server reads. Undefined when it cannot be read.
@@ -11,10 +16,10 @@ export async function modelImage(data: Buffer, type: string): Promise<ImageConte
   try {
     const { createCanvas, loadImage } = await canvasLibrary();
     const image = await loadImage(data);
-    const scale = Math.min(1, IMAGE_SIDE / Math.max(image.width, image.height));
+    const { width, height } = modelImageSize(image.width, image.height);
     // A PNG or JPEG that is small enough goes as it is.
-    if (scale === 1 && data.length <= IMAGE_MAX_BYTES && (type === 'image/png' || type === 'image/jpeg')) return { type: 'image', data: data.toString('base64'), mimeType: type };
-    const canvas = createCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
+    if (width === image.width && height === image.height && data.length <= IMAGE_MAX_BYTES && (type === 'image/png' || type === 'image/jpeg')) return { type: 'image', data: data.toString('base64'), mimeType: type };
+    const canvas = createCanvas(width, height);
     canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
     // JPEG stays JPEG; anything else, GIFs and transparency included, becomes PNG, and a PNG too large for a request a JPEG.
     const png = type === 'image/jpeg' ? undefined : await encode(canvas, 'png');

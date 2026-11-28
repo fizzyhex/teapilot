@@ -492,7 +492,9 @@ export class Conversation {
 
   private async start(): Promise<void> {
     try {
-      await runSession({ request: this.options.request, once: this.options.once, maxPromptChars: this.options.maxPromptChars, input: this.input, run: this.run,
+      const conversation = this.options.play?.conversation ?? this.options.key;
+      const request = { ...this.options.request, scratch: this.options.files?.scratch(conversation) ?? this.options.request.scratch };
+      await runSession({ request, once: this.options.once, maxPromptChars: this.options.maxPromptChars, input: this.input, run: this.run,
         approve: this.approve, log: text => void this.say(text), onEvent: this.onEvent, extension: this.options.extension, onHistory: this.options.onHistory,
         ...(this.options.files ? { files: storeControls(this.options.files, () => this.options.play?.conversation ?? this.options.key) } : {}) });
       if (!this.options.request.signal?.aborted && !this.options.once) await this.say('Session ended. Send a message to start a new one.');

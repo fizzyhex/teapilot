@@ -18,13 +18,13 @@ it('allows fixed git inspection but rejects shell grammar and nominally trusted 
   for (const command of ['git status --short && git reset --hard', 'git show HEAD:app.js', 'git add -A', 'python -c "print(1)"']) await expect(guarded.execute('c2', { command })).rejects.toThrow('planning shell refuses');
   expect(shell.execute).toHaveBeenCalledOnce();
 });
-it('gives read-only exploration a synthesis turn instead of escalating repeated successful reads', () => {
+it('warns about repeated successful reads while leaving exploration available', () => {
   const evidence = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 }, [], undefined, new RequestRecovery(), true);
   evidence.observe('read', { path: 'old-output.txt' }, false, 'same evidence');
   evidence.observe('read', { path: 'old-output.txt' }, false, 'same evidence');
   expect(evidence.warning).toContain('Repeated inspection');
   evidence.observe('read', { path: 'old-output.txt' }, false, 'same evidence');
-  expect(evidence.answerNow).toBe(true);
+  expect(evidence.answerNow).toBe(false);
   expect(evidence.reason).toBeUndefined();
 });
 it('does not convert execution failures into a successful planning answer', () => {
@@ -38,7 +38,7 @@ it('does not convert execution failures into a successful planning answer', () =
 it('treats saved-artifact retrieval as inspection rather than a failed execution workflow', () => {
   const evidence = new Evidence({ repeatedToolCalls: 2, consecutiveFailures: 2, maxEscalations: 2 }, [], undefined, new RequestRecovery(), true);
   for (let index = 0; index < 3; index++) evidence.observe('artifact_read', { id: 'a-existing', search: 'door' }, false, 'same source snippet');
-  expect(evidence.answerNow).toBe(true); expect(evidence.reason).toBeUndefined();
+  expect(evidence.answerNow).toBe(false); expect(evidence.reason).toBeUndefined();
 });
 
 it('keeps publication and access administration outside planning tools regardless of agent type', () => {
@@ -54,16 +54,14 @@ it('uses one junior tool set rather than assigning access by semantic category',
   expect(juniorTools(available).map(item => item.name)).toEqual(['read', 'write', 'edit', 'bash', 'web_read', 'play_test', 'play_inspect', 'report', 'request_capabilities']);
 });
 
-it('warns about sequential paging and synthesizes only when continued paging also pressures context', () => {
+it('warns about sequential paging without ending exploration', () => {
   for (const name of ['read', 'artifact_read', 'web_read']) {
     const evidence = new Evidence({ repeatedToolCalls: 3, consecutiveFailures: 2, maxEscalations: 2 }, [], undefined, new RequestRecovery(), true);
     const args = (offset: number) => ({ path: 'guide.txt', id: 'a-source', url: 'https://example.org/guide', offset });
-    for (let index = 1; index <= 3; index++) expect(evidence.observePaging(name, args(index * 100), false, false)).toBeUndefined();
-    expect(evidence.observePaging(name, args(400), false, false)).toContain('search for the specific question');
-    evidence.observePaging(name, args(500), false, false);
+    for (let index = 1; index <= 3; index++) expect(evidence.observePaging(name, args(index * 100), false)).toBeUndefined();
+    expect(evidence.observePaging(name, args(400), false)).toContain('search for the specific question');
+    for (let index = 5; index <= 7; index++) expect(evidence.observePaging(name, args(index * 100), false)).toBeUndefined();
     expect(evidence.answerNow).toBe(false);
-    evidence.observePaging(name, args(600), false, true);
-    expect(evidence.answerNow).toBe(true);
     expect(evidence.reason).toBeUndefined();
   }
 });
@@ -71,8 +69,8 @@ it('warns about sequential paging and synthesizes only when continued paging als
 it('does not mistake targeted artifact searches or changing sources for sequential paging', () => {
   const evidence = new Evidence({ repeatedToolCalls: 3, consecutiveFailures: 2, maxEscalations: 2 }, [], undefined, new RequestRecovery(), true);
   for (let index = 0; index < 10; index++) {
-    expect(evidence.observePaging('artifact_read', { id: 'a-source', search: 'DoorOpen' }, false, true)).toBeUndefined();
-    expect(evidence.observePaging('read', { path: `source-${index}`, offset: 100 }, false, true)).toBeUndefined();
+    expect(evidence.observePaging('artifact_read', { id: 'a-source', search: 'DoorOpen' }, false)).toBeUndefined();
+    expect(evidence.observePaging('read', { path: `source-${index}`, offset: 100 }, false)).toBeUndefined();
   }
   expect(evidence.answerNow).toBe(false);
 });

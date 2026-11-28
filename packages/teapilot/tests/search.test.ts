@@ -72,16 +72,17 @@ const downSearch = async (model: (body: any) => Parameters<typeof completion>[1]
 };
 const offersSearch = (body: any) => (body.tools ?? []).some((tool: any) => tool.function.name === 'web_search');
 
-it('withdraws tools after a streak of calls that cannot run, so the model answers', async () => {
-  // The model keeps calling web_search after it was taken away, as small local models do.
-  const { f, bodies, searches } = await downSearch(body => body.tools?.length ? { tool: { name: 'web_search', arguments: { query: 'otto' } } } : { text: 'search is down; here is what i know' });
+it('keeps other tools available when a model repeats calls to unavailable search', async () => {
+  let turns = 0;
+  const { f, bodies, searches } = await downSearch(() => ++turns <= 4 ? { tool: { name: 'web_search', arguments: { query: 'otto' } } } : { text: 'search is down; here is what i know' });
   const ends: any[] = [];
   const result = await runHost(f.config, { cwd: f.cwd, workload: 'ask', web: true, prompt: 'Tell me about otto' }, { approve: async () => true, onEvent: event => { if (event.type === 'tool_execution_end') ends.push(event); } });
   expect(result).toMatchObject({ success: true, attempts: 1 });
   expect(searches()).toBe(1);
   expect(ends.map(event => Boolean(event.refused))).toEqual([false, true, true, true]);
   expect(bodies).toHaveLength(5);
-  expect(JSON.stringify(bodies.at(-1).messages)).toContain('tools are withdrawn');
+  expect(offersSearch(bodies.at(-1))).toBe(false);
+  expect(bodies.at(-1).tools).toContainEqual(expect.objectContaining({ function: expect.objectContaining({ name: 'request_escalation' }) }));
 });
 
 it('keeps search off for later attempts once it was unavailable', async () => {

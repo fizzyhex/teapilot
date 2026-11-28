@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runHost, type CheckpointView } from '../src/host.js';
 import { checkpointCard, concerns, continuation, latest, needsFreshContext, renewal, taskwriteTool, workflowTasks, Workflow, type CheckpointDecision, type CheckpointRecord } from '../src/agents/checkpoint.js';
 import { Steering } from '../src/agents/steering.js';
+import { closePage, pageTools } from '../src/agents/page.js';
+import { runSession } from '../src/chat.js';
+import { ExecutionPolicy } from '../src/execution/policy.js';
+import { findAgentBrowser } from '../src/web/agent-browser.js';
 import { completion, events, fixture, jev, mockServer, type Handler } from './helpers.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -35,6 +39,7 @@ const read = (res: any, body: any) => completion(res, { tool: { name: 'read', ar
 const toolNames = (body: any): string[] => (body.tools ?? []).map((tool: any) => tool.function?.name);
 const sent = (body: any) => JSON.stringify(body.messages);
 const generation = (body: any) => /\[checkpoint (\d+)\] you are continuing/.exec(sent(body))?.[1];
+const browserBin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
 
 describe('workflow state', () => {
   it('keeps actionable blockers through parking, refreshes them, and clears them on resume', async () => {
@@ -484,6 +489,54 @@ describe('checkpoints that ask only on a concern', () => {
       expect(views[0]).toMatchObject({ pause: pause === 'always', concerns: [], fallback: 'continue' });
       expect(views[0]!.until.aborted).toBe(true);
     }
+  });
+
+  it.skipIf(!browserBin)('hands a live tab to the next orchestrator and closes it on conversation clear', { timeout: 120_000 }, async () => {
+    let opened = false, resumed = false;
+    const f = await setup((body, req, res) => {
+      if (req.url === '/jev') return jev(res, 'coder.normal');
+      if (req.url?.endsWith('/models')) { res.end('{}'); return; }
+      if (generation(body)) {
+        if (!resumed) {
+          resumed = true;
+          return completion(res, { tool: { name: 'page_act', arguments: { script: 'return window.state', screenshot: false } } });
+        }
+        return completion(res, { text: sent(body).includes('script returned: state from before handoff') ? 'same tab' : 'lost tab' });
+      }
+      if (toolNames(body).includes('checkpoint')) return completion(res, { tool: { name: 'checkpoint', arguments: { status: 'page is ready', next: 'read page state' } } });
+      if (!opened) {
+        opened = true;
+        return completion(res, { tool: { name: 'page_view', arguments: { path: 'index.html', script: "window.state = 'state from before handoff';" } } });
+      }
+      read(res, body);
+    });
+    cleanups.push(() => closePage(f.scratch));
+    await writeFile(join(f.cwd, 'index.html'), '<title>checkpoint tab</title>');
+    f.config.webReader = { mode: 'auto', agentBrowserBin: browserBin! };
+    f.config.policy.limits.attemptTimeoutMs = 45_000;
+    const timed = vi.spyOn(globalThis, 'setTimeout');
+    const idleTimers = () => timed.mock.calls.filter(([, delay]) => delay === 15 * 60_000).length;
+    let whileHandingOff: number | undefined;
+    try {
+      const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Keep working in the browser', scratch: f.scratch }, {
+        approve: async () => true,
+        onCheckpoint: async () => {
+          whileHandingOff = idleTimers();
+          return { action: 'continue' };
+        },
+      });
+      expect(result).toMatchObject({ success: true, text: 'same tab', attempts: 2 });
+      expect(whileHandingOff).toBe(0);
+      expect(idleTimers()).toBe(1);
+    } finally { timed.mockRestore(); }
+
+    await runSession({
+      request: { cwd: f.cwd, prompt: '/convo clear', scratch: f.scratch }, input: async () => '/exit', maxPromptChars: 4000,
+      approve: async () => true, run: async () => { throw new Error('clear must not call the model'); },
+    });
+    const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, f.scratch);
+    const [, act] = pageTools({ policy, bin: browserBin!, stateDir: f.config.stateDir, scratch: f.scratch, vision: false });
+    expect((await act!.execute('after-clear', {})).content[0]).toMatchObject({ text: expect.stringContaining('no page is open') });
   });
 
   it('delivers a steer sent while work runs, before the next model call', async () => {

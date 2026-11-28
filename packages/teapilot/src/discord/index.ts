@@ -33,7 +33,7 @@ import { StatusPresence } from './presence.js';
 import { configureDiscord, discordStatus, removeDiscord } from './setup.js';
 import { readDiscordSettings, type DiscordSettings } from './settings.js';
 import { SkillStore } from '../skills/store.js';
-import { previewPage } from '../agents/page.js';
+import { closePage, closePages, previewPage } from '../agents/page.js';
 import { ExecutionPolicy } from '../execution/policy.js';
 import { locateAgentBrowser } from '../web/agent-browser.js';
 import { lastViewed } from '../web/page/viewed.js';
@@ -135,7 +135,10 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   let setStatus: Gateway['setStatus'] | undefined;
   const files = WorkspaceStore.at(stateDir);
   /** A conversation's scratchpad is working material for its task, so it goes when its history is cleared; files and apps stay. */
-  const clearScratch = (historyKey: string) => { void files.clearScratch(historyKey).catch(error => log(`${historyKey}: scratchpad not cleared: ${error instanceof Error ? error.message : String(error)}`)); };
+  const clearScratch = async (historyKey: string) => {
+    await Promise.all([closePage(files.scratch(historyKey)), files.clearScratch(historyKey)])
+      .catch(error => log(`${historyKey}: session cleanup failed: ${error instanceof Error ? error.message : String(error)}`));
+  };
   const sandbox = new SrtSandbox(stateDir, config.workspace, config.source?.directory);
   void sandbox.status().then(status => log(status.available
     ? `Workspace commands run sandboxed with ${status.tools.map(tool => tool.name).join(', ') || 'no media tools found'}.`
@@ -177,7 +180,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     // Decided now: whoever joins after the last person left starts with a clean collab.
     if (seat === 'collab' && seats.collaborators(channelId)) return Promise.resolve();
     return enqueue(historyKey, async () => {
-      histories.save(historyKey, []); clearScratch(historyKey);
+      histories.save(historyKey, []); await clearScratch(historyKey);
       seats.remember(historyKey, undefined); forgetGrants(historyKey);
       skillStore.forget(historyKey);
     });
@@ -231,7 +234,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       request: { prompt: '', cwd: root, mode: setup.mode ?? settings.startMode, tier: setup.tier, authorization, signal: timeLimited ? AbortSignal.any([signal, AbortSignal.timeout(interactionLifetimeMs)]) : signal,
         // A conversation picks up where it was before a restart, or where the last one-shot in its history left off.
         history: histories.load(historyKey) },
-      onHistory: history => { if (!history.length) clearScratch(historyKey); try { histories.save(historyKey, history); } catch (error) { log(`${historyKey}: history not saved: ${error instanceof Error ? error.message : String(error)}`); } },
+      onHistory: history => { if (!history.length) void clearScratch(historyKey); try { histories.save(historyKey, history); } catch (error) { log(`${historyKey}: history not saved: ${error instanceof Error ? error.message : String(error)}`); } },
       maxPromptChars: config.policy.limits.maxPromptChars,
       run: runTurn,
       onTurnEnd: options.onTurnEnd,
@@ -366,6 +369,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const setup = seats.setup(collabKey);
     seats.sit(channelId, authorId, 'solo');
     const copied = enqueue(collabKey, async () => {
+      await closePage(files.scratch(soloKey));
       histories.save(soloKey, histories.load(collabKey));
       forgetGrants(soloKey); grantStore.save(soloKey, grantStore.load(collabKey));
       await files.copy(collabKey, soloKey);
@@ -377,7 +381,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     void enqueue(soloKey, () => copied.catch(() => undefined));
     void copied.then(() => {
       // Leaving after the copy: if this person was the last one in, the collab is cleared only now.
-      if (!seats.collaborators(channelId)) return enqueue(collabKey, async () => { histories.save(collabKey, []); clearScratch(collabKey); seats.remember(collabKey, undefined); forgetGrants(collabKey); });
+      if (!seats.collaborators(channelId)) return enqueue(collabKey, async () => { histories.save(collabKey, []); await clearScratch(collabKey); seats.remember(collabKey, undefined); forgetGrants(collabKey); });
     }).catch(failed('Forking'));
     await command.respond('Forked the collab: you have your own copy of its conversation and workspace, and /prompt and /reply go to it. The collab carries on for everyone else.');
   };
@@ -447,7 +451,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     if (runningOneShots.get(key)?.active) { await command.respond('teapilot is answering here right now. Wait for it, or /stop it first.'); return; }
     /** Clears a conversation that is not running: its history and scratchpad, and with `withFiles` its workspace. */
     const clear = async (withFiles: boolean) => {
-      histories.save(key, []); clearScratch(key); seats.remember(key, undefined);
+      histories.save(key, []); await clearScratch(key); seats.remember(key, undefined);
       if (withFiles) { await files.clearFiles(key); files.rename(key, ''); }
       log(`${key}: ${command.authorId} ran ${command.text}`);
     };
@@ -600,5 +604,6 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   await skillCache(config.stateDir).close();
   await sandbox.close();
   await Promise.allSettled([...conversations.values()].map(conversation => conversation.done));
+  await closePages();
   await teachat?.close();
 }

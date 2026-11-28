@@ -37,7 +37,7 @@ const __call = (op, args) => new Promise((resolve, reject) => {
   const id = Math.random().toString(36).slice(2);
   const pending = (globalThis.__teapilotPending ??= new Map());
   pending.set(id, { resolve, reject });
-  globalThis.__teapilotInput(JSON.stringify({ id, op, args }));
+  globalThis.__teapilotInput(JSON.stringify({ id, run: __teapilotRun, op, args }));
 });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const $ = selector => document.querySelector(selector), $$ = selector => [...document.querySelectorAll(selector)];
@@ -104,6 +104,10 @@ const click = (target, options = {}) => {
   return __call('click', { ...point, ...options });
 };
 const drag = (from, to, options = {}) => __call('drag', { from: __point(from), to: __point(to), ...options });
+const move = (target, options = {}) => __call('move', { ...__point(target), ...options });
+const mouseDown = (button = 'left') => __call('mouseDown', { button });
+const mouseUp = (button = 'left') => __call('mouseUp', { button });
+const wheel = (dy, target) => __call('wheel', { ...__point(target), dy });
 const press = (key, options = {}) => __call('press', { key, ...options });
 const keyDown = (key, options = {}) => __call('keyDown', { key, ...options });
 const keyUp = (key, options = {}) => __call('keyUp', { key, ...options });
@@ -125,15 +129,12 @@ const fill = async (target, text) => {
 // Relative mouse movement, as a pointer-locked page (a first-person camera) reads it: movementX/Y, a frame per step.
 const look = async (dx, dy = 0, options = {}) => {
   const steps = Math.max(1, Math.min(120, options.steps ?? Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 25)));
-  const target = document.pointerLockElement ?? document.elementFromPoint(innerWidth / 2, innerHeight / 2) ?? document.body;
   let sentX = 0, sentY = 0;
   for (let step = 1; step <= steps; step++) {
     const movementX = Math.round(dx * step / steps) - sentX, movementY = Math.round(dy * step / steps) - sentY;
     sentX += movementX; sentY += movementY;
-    const init = { bubbles: true, composed: true, cancelable: true, movementX, movementY, clientX: innerWidth / 2, clientY: innerHeight / 2, buttons: options.buttons ?? 0 };
-    target.dispatchEvent(new PointerEvent('pointermove', { ...init, pointerType: 'mouse', isPrimary: true }));
-    target.dispatchEvent(new MouseEvent('mousemove', init));
-    await new Promise(resolve => requestAnimationFrame(resolve));
+    await __call('look', { movementX, movementY, buttons: options.buttons });
+    if (step < steps) await new Promise(resolve => requestAnimationFrame(resolve));
   }
 };
 const waitFor = async (check, timeout = 5000) => {
@@ -146,3 +147,12 @@ const waitFor = async (check, timeout = 5000) => {
   }
 };
 `;
+
+/** Relative motion for the emulated pointer lock, which leaves the operating system cursor alone. */
+export const relativeMotion = String.raw`({ movementX, movementY, buttons }) => {
+  const clientX = innerWidth / 2, clientY = innerHeight / 2;
+  const target = document.pointerLockElement ?? document.elementFromPoint(clientX, clientY) ?? document.body;
+  const init = { bubbles: true, composed: true, cancelable: true, movementX, movementY, clientX, clientY, buttons };
+  target.dispatchEvent(new PointerEvent('pointermove', { ...init, pointerType: 'mouse', isPrimary: true }));
+  target.dispatchEvent(new MouseEvent('mousemove', init));
+}`;

@@ -5,12 +5,14 @@ import { connect } from 'node:net';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WebSocketServer } from 'ws';
 import { ExecutionPolicy } from '../src/execution/policy.js';
 import { canvasLibrary, encode } from '../src/discord/images.js';
-import { closePages, pageTools } from '../src/agents/page.js';
+import { closePage, closePages, pageTools } from '../src/agents/page.js';
 import { pickTip } from '../src/agents/tips.js';
 import { findAgentBrowser, type Runner } from '../src/web/agent-browser.js';
 import { isPublicAddress } from '../src/web/policy.js';
+import { Cdp, CdpTimeout } from '../src/web/page/cdp.js';
 import { diffScreens } from '../src/web/page/diff.js';
 import { PageHost } from '../src/web/page/host.js';
 import { keyEvent, modifierBits } from '../src/web/page/input.js';
@@ -120,6 +122,25 @@ it('launches the page browser muted', async () => {
   expect(launches[0]!.split(',')).toContain('--mute-audio');
 });
 
+it('times out an unanswered DevTools navigation and ignores its late reply', async () => {
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  cleanups.push(() => new Promise(resolve => server.close(() => resolve())));
+  server.on('connection', socket => {
+    let navigation: number;
+    socket.on('message', raw => {
+      const { id, method } = JSON.parse(raw.toString());
+      if (method === 'Page.navigate') { navigation = id; return; }
+      socket.send(JSON.stringify({ id: navigation, result: { late: true } }));
+      socket.send(JSON.stringify({ id, result: { ready: true } }));
+    });
+  });
+  const cdp = await Cdp.connect(`ws://127.0.0.1:${(server.address() as { port: number }).port}`);
+  cleanups.unshift(async () => cdp.close());
+  await expect(cdp.send('Page.navigate', { url: 'about:blank' }, 'tab', 25)).rejects.toBeInstanceOf(CdpTimeout);
+  await expect(cdp.send('Page.getNavigationHistory')).resolves.toEqual({ ready: true });
+});
+
 it('names keys as Chrome dispatches them', () => {
   expect(keyEvent('ArrowUp')).toEqual({ key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
   expect(keyEvent('Space')).toEqual({ key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' });
@@ -166,6 +187,90 @@ it('tips about page_view after a page is written, once page tools are there', ()
 // The rest drives a real browser: it runs where agent-browser and Chrome are installed.
 const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
 const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+it.skipIf(!bin)('refreshes a canvas screenshot in place and reports the scale for trusted clicks', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><title>canvas menu</title>
+<style>body { margin: 0 }</style>
+<canvas width="1280" height="800"></canvas>
+<script>
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+ctx.fillRect(600, 550, 80, 50);
+window.selected = false;
+canvas.addEventListener('wheel', event => {
+  if (event.isTrusted) window.wheelEvent = [event.deltaY, event.clientX, event.clientY];
+});
+canvas.addEventListener('click', event => {
+  if (event.isTrusted && event.clientX === 640 && event.clientY === 575) {
+    window.selected = true;
+    ctx.clearRect(600, 550, 80, 50);
+  }
+});
+</script>`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, undefined, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: true });
+  await view!.execute('1', { path: '.' });
+  const initial = await act!.execute('2', {});
+  expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels for a 1280×800 css viewport') });
+  expect(initial.content[1]).toMatchObject({ type: 'image' });
+  const missing = await act!.execute('3', { script: "await click('text=Done')", screenshot: false });
+  expect(missing.details).toMatchObject({ outcome: { failed: true } });
+  const click = await act!.execute('4', { script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
+  expect(click.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
+  const refreshed = await act!.execute('5', {});
+  expect(refreshed.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
+  const scrolled = await act!.execute('6', { script: 'await wheel(120, {x: 640, y: 400}); return await waitFor(() => window.wheelEvent)', screenshot: false });
+  expect(scrolled.content[0]).toMatchObject({ text: expect.stringContaining('script returned: [\n 120,\n 640,\n 400\n]') });
+});
+
+it.skipIf(!bin)('runs saved moves and releases input on completion, timeout and abort', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  await mkdir(scratch);
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><style>body{margin:0}canvas{display:block}</style><canvas width="1280" height="800"></canvas><script>
+window.inputs = [];
+for (const name of ['mousedown', 'mouseup', 'mousemove', 'keydown', 'keyup']) {
+  addEventListener(name, event => inputs.push([name, event.key ?? event.buttons, event.clientX ?? 0, event.isTrusted]));
+}
+document.addEventListener('contextmenu', event => event.preventDefault());
+</script>`);
+  await writeFile(join(f.cwd, 'prepare.js'), 'window.prepared = 42');
+  await writeFile(join(scratch, 'moves.js'), `
+await move({ x: 80, y: 100 });
+await keyDown('w');
+await mouseDown('right');
+await move({ x: 160, y: 100 }, { steps: 4, duration: 160 });
+return { prepared: window.prepared, moved: inputs.some(([type, buttons, x, trusted]) => type === 'mousemove' && buttons === 2 && x === 160 && trusted) };
+`);
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: false, scratch });
+  const textOf = (result: { content: Array<{ type: string; text?: string }> }) => result.content.find(part => part.type === 'text')?.text;
+  expect(textOf(await view!.execute('1', { path: '.', script_path: 'prepare.js' }))).toContain('script finished');
+  expect(textOf(await act!.execute('2', { script_path: '.tmp-scratchpad/moves.js' }))).toContain('"moved": true');
+  expect(textOf(await act!.execute('3', { script: 'return JSON.stringify(window.inputs.slice(-2))' }))).toContain('[["mouseup",0,160,true],["keyup","w",0,true]]');
+  expect(textOf(await act!.execute('4', { script_path: '../outside.js' }))).toContain('Path must be a file inside');
+  expect(textOf(await act!.execute('5', { script: 'return 1', script_path: 'prepare.js' }))).toContain('pass either script or script_path');
+
+  const pending = `window.inputs.length = 0; await move({x: 180, y: 100}); await keyDown('w'); await mouseDown();
+await sleep(1300);
+await look(90).catch(() => {});
+await click({x: 220, y: 100}).catch(() => {});
+window.lateScript = true;`;
+  expect(textOf(await act!.execute('6', { seconds: 1, script: pending }))).toContain('script timed out after 1s');
+  const after = await act!.execute('7', { script: "await waitFor(() => window.lateScript); return JSON.stringify(window.inputs);" });
+  expect(textOf(after)).toContain('[["mousemove",0,180,true],["keydown","w",0,true],["mousedown",1,180,true],["mouseup",0,180,true],["keyup","w",0,true]]');
+
+  const controller = new AbortController();
+  const abort = setTimeout(() => controller.abort(new Error('user stopped')), 500);
+  try {
+    await expect(act!.execute('8', { script: "await keyDown('w'); await press('a', {hold: 5000})" }, controller.signal)).rejects.toThrow('user stopped');
+  } finally { clearTimeout(abort); }
+  const later = await act!.execute('9', { script: 'return JSON.stringify(window.inputs.slice(-4))' });
+  expect(textOf(later)).toContain('[["keydown","w",0,true],["keydown","a",0,true],["keyup","a",0,true],["keyup","w",0,true]]');
+
+  await closePage(scratch);
+  expect(textOf(await act!.execute('10', {}))).toContain('no page is open');
+});
 
 it.skipIf(!bin)('allows browser scripts to POST to public sites', { timeout: 120_000 }, async () => {
   const { server, port } = await upstreamServer();

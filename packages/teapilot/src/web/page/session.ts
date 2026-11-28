@@ -6,9 +6,10 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agentBrowserConfig, agentBrowserEnvironment, agentBrowserJson, browserLaunchArgs, type Runner } from '../agent-browser.js';
 import type { AddressPolicy } from '../policy.js';
-import { Cdp } from './cdp.js';
+import { Cdp, CdpTimeout } from './cdp.js';
+import { PageControls } from './controls.js';
 import { PageHost, type Refusal, type SiteFiles } from './host.js';
-import { helperSource, keyEvent, modifierBits } from './input.js';
+import { helperSource } from './input.js';
 import { pointerLockShim } from './pointer.js';
 import { webrtcGuard } from './webrtc.js';
 
@@ -39,7 +40,7 @@ export interface PageEvents {
   refused: Refusal[];
 }
 
-export interface ScriptResult { value?: unknown; error?: string; navigated?: string; timedOut?: boolean }
+export interface ScriptResult { value?: unknown; error?: string; navigated?: string; timedOut?: boolean; cancelled?: boolean }
 
 /** The script's lines start after the helpers and the two wrapping lines. */
 const scriptStart = helperSource.split('\n').length + 1;
@@ -81,6 +82,10 @@ export class PageSession {
   private readonly loading = new Set<string>();
   private loaded?: () => void;
   private queue: Promise<unknown> = Promise.resolve();
+  private active?: { id: string; cancel: AbortController; controls: PageControls; queue: Promise<void> };
+  private readonly cursor = { x: 640, y: 400 };
+  private heartbeat?: NodeJS.Timeout;
+  private renewing?: Promise<unknown>;
   viewport: Viewport = viewports.desktop;
   url?: string;
   private recording?: { video: string; target: string };
@@ -99,6 +104,24 @@ export class PageSession {
 
   get open(): boolean { return Boolean(this.cdp?.open && this.page); }
 
+  private disconnect(): void {
+    clearInterval(this.heartbeat);
+    this.active?.cancel.abort();
+    this.cdp?.close();
+    this.cdp = undefined;
+    this.page = undefined;
+    this.sessions.clear();
+  }
+
+  /** If Chrome stops answering page commands, the next navigation starts with a fresh browser. */
+  private async pageCommand<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    try { return await this.cdp!.send<T>(method, params, this.page); }
+    catch (error) {
+      if (error instanceof CdpTimeout) this.disconnect();
+      throw error;
+    }
+  }
+
   private config?: string;
   /**
    * How the browser is launched. agent-browser compares these on every command and restarts the browser when they
@@ -115,13 +138,14 @@ export class PageSession {
   /** Starts the browser and its host, or does nothing when they are running. */
   async ensure(): Promise<void> {
     if (this.open) return;
-    this.cdp?.close(); this.cdp = undefined; this.sessions.clear();
+    this.disconnect();
+    await this.renewing;
     await this.host.close();
     await this.host.start();
     // A session left by an earlier run, or a browser that went away, would keep its old proxy.
     await this.agent(['close'], 15_000).catch(() => undefined);
     this.launch = {
-      AGENT_BROWSER_PROXY: this.host.origin, AGENT_BROWSER_PROXY_BYPASS: '<-loopback>', AGENT_BROWSER_IDLE_TIMEOUT_MS: String(15 * 60_000),
+      AGENT_BROWSER_PROXY: this.host.origin, AGENT_BROWSER_PROXY_BYPASS: '<-loopback>', AGENT_BROWSER_IDLE_TIMEOUT_MS: String(25 * 60_000),
       AGENT_BROWSER_ARGS: [...browserLaunchArgs, '--disable-background-networking', ...this.webrtc ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--force-webrtc-ip-handling-policy']].join(','),
     };
     const opened = await this.agent<{ targetId?: string }>(['open', 'about:blank'], 60_000);
@@ -132,6 +156,11 @@ export class PageSession {
     this.page = sessionId;
     this.listen(cdp);
     await this.prepare(sessionId, true);
+    // DevTools traffic bypasses the daemon. Renew its lease while the host owns the tab.
+    this.heartbeat = setInterval(() => {
+      if (this.open) this.renewing = this.agent(['get', 'cdp-url'], 5000).catch(() => undefined);
+    }, 5 * 60_000);
+    this.heartbeat.unref();
   }
 
   /** What every session of this tab, its frames' and workers' included, reports and refuses. */
@@ -191,7 +220,8 @@ export class PageSession {
     cdp.on('Network.responseReceived', (params, sessionId) => {
       if (!ours(sessionId)) return;
       const { requestId, response } = params as { requestId: string; response: { status: number; url: string } };
-      if (response.status >= 400 && !this.wasRefused(response.url) && !/\/favicon\.ico$/.test(response.url)) this.failure(`${response.status} ${this.requests.get(requestId)?.method ?? 'GET'} ${this.shortUrl(response.url)}`);
+      const method = this.requests.get(requestId)?.method ?? 'GET';
+      if (response.status >= 400 && !this.wasRefused(response.url, method) && !/\/favicon\.ico$/.test(response.url)) this.failure(`${response.status} ${method} ${this.shortUrl(response.url)}`);
     });
     cdp.on('Network.loadingFinished', params => { this.settled(String((params as { requestId: string }).requestId)); });
     cdp.on('Network.loadingFailed', (params, sessionId) => {
@@ -201,7 +231,7 @@ export class PageSession {
       const request = this.requests.get(requestId);
       if (!request) return;
       // Requests the host or the tab refused are listed with their reason instead.
-      if (errorText === 'net::ERR_BLOCKED_BY_CLIENT' || this.wasRefused(request.url)) return;
+      if (errorText === 'net::ERR_BLOCKED_BY_CLIENT' || this.wasRefused(request.url, request.method)) return;
       this.failure(`${errorText.replace(/^net::/, '')} ${request.method} ${this.shortUrl(request.url)}`);
     });
     cdp.on('Page.loadEventFired', (_params, sessionId) => { if (sessionId === this.page) this.loaded?.(); });
@@ -244,11 +274,12 @@ export class PageSession {
     else if (kind === 'candidate') this.refuse(`webrtc ${where}`, 'private and local addresses are never reached; a peer there can still connect from its side');
     else if (kind === 'server') this.refuse(`webrtc server ${where}`, 'private and local addresses are never reached');
   }
-  /** Whether the host or the tab refused a request to this URL's host, which the report lists with its reason. */
-  private wasRefused(url: string): boolean {
-    let host: string;
-    try { host = new URL(url).host; } catch { return false; }
-    return [...this.events.refused, ...this.host.refused].some(entry => entry.url.includes(`//${host}`));
+  /** Whether this request or its HTTPS tunnel was refused and will be reported with a reason. */
+  private wasRefused(url: string, method: string): boolean {
+    let origin: string;
+    try { origin = new URL(url).origin; } catch { return false; }
+    return [...this.events.refused, ...this.host.refused].some(entry =>
+      entry.url === url || entry.url === `${method} ${url}` || (origin.startsWith('https://') && entry.url === origin));
   }
 
   /** What happened since the last call, the host's refusals included. */
@@ -264,20 +295,26 @@ export class PageSession {
     await this.ensure();
     const cdp = this.cdp!, page = this.page!;
     this.viewport = viewport;
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: viewport.mobile }, page);
+    Object.assign(this.cursor, { x: viewport.width / 2, y: viewport.height / 2 });
+    await this.pageCommand('Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: viewport.mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: viewport.mobile }, page).catch(() => undefined);
     this.takeEvents(); this.loading.clear();
     const started = Date.now();
+    let timer: NodeJS.Timeout | undefined;
     const loaded = new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(false), loadTimeoutMs);
-      this.loaded = () => { clearTimeout(timer); resolve(true); };
+      timer = setTimeout(() => resolve(false), loadTimeoutMs);
+      this.loaded = () => resolve(true);
     });
-    const result = await cdp.send<{ errorText?: string }>('Page.navigate', { url }, page);
-    if (result.errorText) { this.loaded = undefined; return { error: result.errorText.replace(/^net::/, ''), ms: Date.now() - started }; }
-    const finished = await loaded;
-    this.loaded = undefined;
-    await this.settle();
-    return { ms: Date.now() - started, slow: !finished };
+    try {
+      const result = await this.pageCommand<{ errorText?: string }>('Page.navigate', { url });
+      if (result.errorText) return { error: result.errorText.replace(/^net::/, ''), ms: Date.now() - started };
+      const finished = await loaded;
+      await this.settle();
+      return { ms: Date.now() - started, slow: !finished };
+    } finally {
+      clearTimeout(timer);
+      this.loaded = undefined;
+    }
   }
 
   /** Waits for requests to stop (at most a few seconds) and for two frames to paint. */
@@ -288,28 +325,38 @@ export class PageSession {
     await this.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', 2000).catch(() => undefined);
   }
 
-  private async evaluate(expression: string, timeoutMs: number): Promise<{ value?: unknown; error?: string }> {
-    const answer = this.cdp!.send<{ result?: { value?: unknown; type?: string; description?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>('Runtime.evaluate',
-      { expression, awaitPromise: true, returnByValue: true, userGesture: true }, this.page);
-    const timer = delay(timeoutMs, 'timeout' as const);
-    const result = await Promise.race([answer, timer]);
-    if (result === 'timeout') return { error: `timeout:${timeoutMs}` };
+  private async evaluate(expression: string, timeoutMs: number, signal?: AbortSignal): Promise<{ value?: unknown; error?: string }> {
+    const result = await this.cdp!.send<{ result?: { value?: unknown; type?: string; description?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>('Runtime.evaluate',
+      { expression, awaitPromise: true, returnByValue: true, userGesture: true }, this.page, timeoutMs, signal);
     if (result.exceptionDetails) return { error: (result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? 'error').split('\n').slice(0, 4).join('\n') };
     return { value: result.result?.type === 'undefined' ? undefined : result.result?.value ?? result.result?.description };
   }
 
   /** Runs `script`, the body of an async function, with the input helpers; its return value comes back as JSON. */
-  async run(script: string, timeoutMs: number): Promise<ScriptResult> {
+  async run(script: string, timeoutMs: number, signal?: AbortSignal): Promise<ScriptResult> {
     if (!this.open) throw new Error('no page is open');
+    if (signal?.aborted) return { cancelled: true };
+    if (this.active) throw new Error('a page script is already running');
+    const id = randomUUID(), cancel = new AbortController();
+    const running = signal ? AbortSignal.any([cancel.signal, signal]) : cancel.signal;
+    const active = { id, cancel, controls: new PageControls(this.cdp!, this.page!, this.cursor, running), queue: Promise.resolve() };
+    this.active = active;
     const before = this.url;
     let outcome: { value?: unknown; error?: string };
-    try { outcome = await this.evaluate(`(async () => {${helperSource}\nreturn await (async () => {\n${script}\n})();\n})()`, timeoutMs); }
+    try { outcome = await this.evaluate(`(async () => {const __teapilotRun = ${JSON.stringify(id)};${helperSource}\nreturn await (async () => {\n${script}\n})();\n})()`, timeoutMs, running); }
     catch (error) {
+      if (running.aborted) return { cancelled: true };
+      if (error instanceof CdpTimeout) return { timedOut: true };
       const message = error instanceof Error ? error.message : String(error);
       if (!/context was destroyed|navigated|Cannot find context/i.test(message)) throw error;
       outcome = {};
+    } finally {
+      cancel.abort();
+      await active.queue;
+      await active.controls.release();
+      this.active = undefined;
     }
-    if (outcome.error === `timeout:${timeoutMs}`) return { timedOut: true };
+    if (signal?.aborted) return { cancelled: true };
     if (outcome.error) outcome.error = scriptLines(outcome.error);
     // A script that follows a link or submits a form takes the page with it.
     if (this.url !== before || /context was destroyed|navigated/i.test(outcome.error ?? '')) {
@@ -327,51 +374,17 @@ export class PageSession {
     const cdp = this.cdp!, page = this.page!;
     let id = '', failure: string | undefined;
     try {
-      const { id: callId, op, args } = JSON.parse(payload) as { id: string; op: string; args: Record<string, unknown> };
+      const { id: callId, run, op, args } = JSON.parse(payload) as { id: string; run: string; op: string; args: Record<string, unknown> };
       id = callId;
-      const modifiers = modifierBits(args.modifiers);
-      const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) =>
-        cdp.send('Input.dispatchMouseEvent', { type, x, y, modifiers, button: type === 'mouseMoved' && !extra.buttons ? 'none' : 'left', ...extra }, page);
-      const key = async (type: 'keyDown' | 'keyUp', name: string) => {
-        const event = keyEvent(name);
-        if (!event) throw new Error(`unknown key ${JSON.stringify(name)}; use KeyboardEvent.key names such as ArrowUp, Enter or a`);
-        const { text, ...rest } = event;
-        await cdp.send('Input.dispatchKeyEvent', { type: type === 'keyDown' && text ? 'keyDown' : type === 'keyDown' ? 'rawKeyDown' : 'keyUp', modifiers, ...rest, ...type === 'keyDown' && text ? { text, unmodifiedText: text } : {} }, page);
-      };
-      if (op === 'click') {
-        const x = Number(args.x), y = Number(args.y), count = Number(args.count ?? 1);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('click needs a selector or {x, y}');
-        await mouse('mouseMoved', x, y);
-        for (let index = 1; index <= count; index++) {
-          await mouse('mousePressed', x, y, { clickCount: index });
-          await mouse('mouseReleased', x, y, { clickCount: index });
-        }
-      } else if (op === 'drag') {
-        const from = args.from as { x: number; y: number }, to = args.to as { x: number; y: number };
-        const steps = Math.max(2, Math.min(60, Number(args.steps ?? 12)));
-        await mouse('mouseMoved', from.x, from.y);
-        await mouse('mousePressed', from.x, from.y, { clickCount: 1 });
-        for (let step = 1; step <= steps; step++) await mouse('mouseMoved', from.x + (to.x - from.x) * step / steps, from.y + (to.y - from.y) * step / steps, { buttons: 1 });
-        await mouse('mouseReleased', to.x, to.y, { clickCount: 1 });
-      } else if (op === 'press') {
-        await key('keyDown', String(args.key));
-        await delay(Math.max(0, Math.min(10_000, Number(args.hold ?? 0))));
-        await key('keyUp', String(args.key));
-      } else if (op === 'keyDown' || op === 'keyUp') {
-        await key(op, String(args.key));
-      } else if (op === 'insertText') {
-        await cdp.send('Input.insertText', { text: String(args.text) }, page);
-      } else if (op === 'type') {
-        for (const character of String(args.text).slice(0, 2000)) {
-          if (character === '\n') { await key('keyDown', 'Enter'); await key('keyUp', 'Enter'); continue; }
-          if (keyEvent(character)) { await key('keyDown', character); await key('keyUp', character); }
-          else await cdp.send('Input.insertText', { text: character }, page);
-        }
-      } else throw new Error(`unknown input ${op}`);
+      const active = this.active;
+      if (!active || active.id !== run || active.controls.signal.aborted) throw new Error('this page script has ended');
+      const next = active.queue.then(() => active.controls.perform(op, args, context));
+      active.queue = next.catch(() => undefined);
+      await next;
     } catch (error) { failure = error instanceof Error ? error.message : String(error); }
     if (!id) return;
     const settle = `(() => { const call = globalThis.__teapilotPending?.get(${JSON.stringify(id)}); globalThis.__teapilotPending?.delete(${JSON.stringify(id)}); ${failure ? `call?.reject(new Error(${JSON.stringify(failure)}))` : 'call?.resolve()'}; })()`;
-    await cdp.send('Runtime.evaluate', { expression: settle, contextId: context }, page).catch(() => undefined);
+    await cdp.send('Runtime.evaluate', { expression: settle, contextId: context }, page, 2000).catch(() => undefined);
   }
 
   async title(): Promise<string> {
@@ -383,14 +396,14 @@ export class PageSession {
   async screenshot(full = false): Promise<{ png: Buffer; height: number; cut?: number }> {
     if (!this.open) throw new Error('no page is open');
     if (!full) {
-      const { data } = await this.cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, this.page);
+      const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png' });
       return { png: Buffer.from(data, 'base64'), height: this.viewport.height };
     }
-    const metrics = await this.cdp!.send<{ cssContentSize: { width: number; height: number } }>('Page.getLayoutMetrics', {}, this.page);
+    const metrics = await this.pageCommand<{ cssContentSize: { width: number; height: number } }>('Page.getLayoutMetrics');
     // A mobile page without a viewport tag lays out wider than the screen, so the content's own width is taken.
     const width = Math.min(2560, Math.max(this.viewport.width, Math.ceil(metrics.cssContentSize.width)));
     const total = Math.ceil(metrics.cssContentSize.height), height = Math.max(this.viewport.height, Math.min(total, fullPageLimit));
-    const { data } = await this.cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height, scale: 1 } }, this.page);
+    const { data } = await this.pageCommand<{ data: string }>('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width, height, scale: 1 } });
     return { png: Buffer.from(data, 'base64'), height, ...total > height ? { cut: total } : {} };
   }
 
@@ -423,7 +436,8 @@ export class PageSession {
 
   /** Closes the browser and the host. */
   async stop(): Promise<void> {
-    this.cdp?.close(); this.cdp = undefined; this.page = undefined; this.sessions.clear();
+    this.disconnect();
+    await this.renewing;
     await this.agent(['close'], 15_000).catch(() => undefined);
     await this.host.close().catch(() => undefined);
   }

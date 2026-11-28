@@ -216,20 +216,21 @@ it('works in its instructor\'s folder when neither has the repository', async ()
   expect(await readFile(join(f.scratch, 'notes.txt'), 'utf8')).toBe('from the junior');
 });
 
-it('keeps report for a junior whose other tools are withdrawn', async () => {
+it('lets a junior report after repeated unavailable calls', async () => {
   const bodies: any[] = [];
   let instructorCalls = 0;
   const f = await setup((body, _req, res) => {
     if (junior(body)) {
       bodies.push(body);
-      // A tool it does not have is refused, until the host withdraws everything but report.
-      return completion(res, names(body).length > 1 ? { tool: { name: 'bash', arguments: { command: 'npm test' } } }
+      return completion(res, bodies.length <= 5 ? { tool: { name: 'bash', arguments: { command: 'npm test' } } }
         : { tool: { name: 'report', arguments: { status: 'stuck', summary: 'I could not run the tests.' } } });
     }
     completion(res, ++instructorCalls === 1 ? { tool: { name: 'delegate_task', arguments: { label: 'Run project tests', prompt: 'Run the tests.', agent_type: 'write', artifacts: [] } } } : { text: 'The junior could not run them.' });
   });
   await run(f, { scratch: f.scratch, workload: 'ask' });
-  expect(names(bodies.at(-1))).toEqual(['report']);
+  expect(bodies).toHaveLength(6);
+  expect(names(bodies.at(-1))).toContain('report');
+  expect(names(bodies.at(-1))).toContain('read');
   expect((await events(f.config)).find(event => event.type === 'delegate')).toMatchObject({ status: 'stuck' });
   expect((await events(f.config)).find(event => event.type === 'delegate')?.stopped).toBeUndefined();
 });
@@ -387,7 +388,7 @@ it('returns actionable recovery with a blocked task and its report pointer', asy
   const parent = { ...f, workflow, tier: 'normal' as const, workload: 'coder' as const, web: false, prompt: 'parent', approve: async () => true };
   const delegated = delegateTool(parent, f.scratch, f.cwd, { pause() {}, resume() {} }, async child => {
     for (let index = 0; index < 15; index++) allowance.consumeTool(child.junior!.name);
-    return { success: false, text: 'partial data in level.txt', reason: 'ineffective_calls', turns: 1, toolCalls: 15 };
+    return { success: false, text: 'partial data in level.txt', reason: 'turn_limit', turns: 1, toolCalls: 15 };
   }, allowance);
   const reply = await delegated.tool.execute('a', { label: 'Encode level data', prompt: 'encode level', agent_type: 'write', artifacts: [] });
   expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('blocked is not cancelled') });

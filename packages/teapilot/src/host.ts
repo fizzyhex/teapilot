@@ -24,6 +24,7 @@ import { markWork } from './teachat/busy.js';
 import { directTier, effectiveProfile, modelFor, profileFor, thinkingFor } from './routing/execution.js';
 import { WebController } from './web/controller.js';
 import { RequestRecovery } from './agents/recovery.js';
+import { holdPage } from './agents/page.js';
 import { checkpointCard, checkpointDetails, concerns, continuation, needsFreshContext, renewal, withoutCheckpointNotices, Workflow, type CheckpointDecision, type CheckpointRecord, type Concern, type HandoffReason } from './agents/checkpoint.js';
 import { Steering } from './agents/steering.js';
 import { RequestAllowance, planningCallLimit, resolveToolBudget } from './agents/allowance.js';
@@ -230,7 +231,6 @@ export async function runHost(config: Config, request: HostRequest, dependencies
   };
   const incomplete = (attempt: AttemptResult, fallback?: string) => {
     const stop = attempt.stopped ?? attempt.reason ?? 'incomplete';
-    const usedRepository = selected?.startsWith('coder.') || changedFiles.size > 0 || shellRan;
     const termination = attempt.ending?.termination;
     const actions: Record<string, string> = {
       approval_denied: 'review the denied action before deciding whether to approve it.',
@@ -245,7 +245,6 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       context_limit: 'try a smaller request, or /tier reasoning or /tier deep if a larger context window is configured; /convo clear clears the conversation history.',
       payload_limit: 'try sending a smaller request or attachment.',
       budget: 'check the request and daily spending limits before retrying.',
-      ineffective_calls: usedRepository ? 'check the current files, then ask for a smaller concrete change.' : 'try a narrower question, or check search with teapilot doctor --live.',
       test_failures: 'use the failing check output as the next task.',
       tool_failures: 'check the tool’s path or command before retrying.',
       search_unavailable: `check the search connection and JSON output. ${searchRepair(config)}`,
@@ -291,6 +290,8 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     task?.finish(status);
     return { ...result, steps, ...(historyText ? { historyText } : {}), ...(task ? { taskId } : {}) };
   };
+  const browserKey = request.scratch ?? request.sessionId ?? cwd;
+  const releasePage = holdPage(browserKey);
   try {
     await budget.load();
     if (request.planAction === 'approve') currentPlan = plans?.approve();
@@ -474,7 +475,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           }
           return activate(required, reason, signal);
         } : undefined,
-        unresolvedChecks: previous?.unresolvedChecks, searchUnavailable: searchDisabled, webController: web, scratch: request.scratch, attempt: attempts - 1, requestText: currentPrompt,
+        unresolvedChecks: previous?.unresolvedChecks, searchUnavailable: searchDisabled, webController: web, scratch: request.scratch, browserKey, attempt: attempts - 1, requestText: currentPrompt,
         // Each attempt fits earlier turns, with their steps, to its own model's context.
         history: request.history, onEvent: dependencies.onEvent, onActivity: dependencies.onActivity, onReasoning: dependencies.onReasoning, beforeMutation: dependencies.beforeMutation,
         // One question at a time: a background junior and its instructor can both need an answer.
@@ -525,7 +526,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           card?.abort(); card = new AbortController();
           const view: CheckpointView = {
             record, ...checkpointCard(record, raised), details: checkpointDetails(record, flow!.path(record)), concerns: raised, pause,
-            fallback: raised.some(concern => concern.kind === 'stalled') ? 'stop' : 'continue',
+            fallback: 'continue',
             later: late => { if (late.action === 'steer') steering.steer(late.text); else if (late.action === 'stop') steering.stop(); },
             until: card.signal,
           };
@@ -575,10 +576,8 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         });
         const next = fallback.find(item => item.assessment.allowed)?.tier;
         if (!next) {
-          const resumableSameTier = ['unsupported', 'turn_limit', 'ineffective_calls', 'tool_failures', 'test_failures'];
-          const repositoryWork = selected?.startsWith('coder.') || changedFiles.size > 0 || shellRan;
-          // Without repository work, resuming the same model after repeated calls just repeats them.
-          const madeProgress = previous.reason === 'ineffective_calls' ? repositoryWork : previous.turns > 0 || repositoryWork;
+          const resumableSameTier = ['unsupported', 'turn_limit', 'tool_failures', 'test_failures'];
+          const madeProgress = previous.turns > 0 || selected?.startsWith('coder.') || changedFiles.size > 0 || shellRan;
           if (!previous.reason || !resumableSameTier.includes(previous.reason) || !madeProgress) {
             const ended = await ending('escalation_unavailable', `Fallback unavailable: ${fallback.map(item => `${item.tier}: ${item.assessment.reason}`).join('; ') || `no ${previous.reason === 'overthinking' ? 'lower' : 'higher'} tier configured`}.`);
             if (ended) return ended;
@@ -599,7 +598,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     if (request.signal?.aborted) return await finish(false, 'cancelled', 'Request cancelled.');
     await telemetry.event('request_error', { name: error instanceof Error ? error.name : 'Error' });
     throw error;
-  } finally { try { await unlock(); } finally { await idle(); dependencies.onActivity?.(undefined); } }
+  } finally { releasePage(); try { await unlock(); } finally { await idle(); dependencies.onActivity?.(undefined); } }
 }
 
 /** The host's own checkpoint, for an orchestrator that ran out without submitting one: its notes are absent, its facts are not. */
@@ -613,7 +612,7 @@ async function forcedCheckpoint(flow: Workflow, attempt: AttemptResult): Promise
 
 /** A failure that would end the request, as a checkpoint; not for the agent a failure already handed to, so failures never chain. */
 async function failover(flow: Workflow, attempt: AttemptResult, last?: { reason: HandoffReason; generation: number }): Promise<CheckpointRecord | undefined> {
-  const failures: Record<string, HandoffReason> = { approval_denied: 'cancelled', context_limit: 'context_limit', search_unavailable: 'search_unavailable', ineffective_calls: 'ineffective_calls' };
+  const failures: Record<string, HandoffReason> = { approval_denied: 'cancelled', context_limit: 'context_limit', search_unavailable: 'search_unavailable' };
   const termination = attempt.ending?.termination;
   // One clean-context recovery for an unusable announced call, not for outages or confirmed provider loops.
   const missingCall = attempt.reason === 'provider_error' && attempt.ending?.stopReason === 'toolUse' && termination?.finishReason === 'tool_calls' && !termination.toolData && !termination.parsedCalls && !termination.eosReason;
