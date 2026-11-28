@@ -131,6 +131,12 @@ export async function agentBrowserJson<T = Record<string, unknown>>(bin: string,
   return (parsed.data ?? {}) as T;
 }
 
+/**
+ * Chrome flags every browser teapilot launches carries. The browser is headless but still plays sound on the
+ * machine's default output device, which a remote-desktop host may stream elsewhere, so it is always muted.
+ */
+export const browserLaunchArgs: readonly string[] = ['--mute-audio'];
+
 /** The environment agent-browser runs in: none of a person's own agent-browser settings or proxies apply. */
 export const agentBrowserEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGENT_BROWSER_|(HTTPS?|ALL|NO)_PROXY$)/i.test(key)));
@@ -151,7 +157,7 @@ export async function agentBrowserConfig(stateDir: string): Promise<string> {
 export async function agentBrowserRead(bin: string, url: string, stateDir: string, options: { signal?: AbortSignal; timeoutMs?: number; run?: Runner } = {}): Promise<AgentBrowserResult> {
   const home = managedDirectory(stateDir);
   const config = await agentBrowserConfig(stateDir);
-  const env = agentBrowserEnvironment();
+  const env = { ...agentBrowserEnvironment(), AGENT_BROWSER_ARGS: browserLaunchArgs.join(',') };
   const timeoutMs = options.timeoutMs ?? 15_000;
   const stdout = await (options.run ?? runAgentBrowser)(bin, ['read', url, '--json', '--timeout', String(timeoutMs - 2000), '--session', 'teapilot', '--namespace', 'teapilot', '--idle-timeout', '2m', '--config', config],
     { cwd: home, env, signal: options.signal, timeoutMs });

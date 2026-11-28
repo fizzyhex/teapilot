@@ -4,7 +4,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { agentBrowserConfig, agentBrowserEnvironment, agentBrowserJson, type Runner } from '../agent-browser.js';
+import { agentBrowserConfig, agentBrowserEnvironment, agentBrowserJson, browserLaunchArgs, type Runner } from '../agent-browser.js';
 import type { AddressPolicy } from '../policy.js';
 import { Cdp } from './cdp.js';
 import { PageHost, readingMethods, type Refusal, type SiteFiles } from './host.js';
@@ -122,7 +122,7 @@ export class PageSession {
     await this.agent(['close'], 15_000).catch(() => undefined);
     this.launch = {
       AGENT_BROWSER_PROXY: this.host.origin, AGENT_BROWSER_PROXY_BYPASS: '<-loopback>', AGENT_BROWSER_IDLE_TIMEOUT_MS: String(15 * 60_000),
-      AGENT_BROWSER_ARGS: ['--disable-background-networking', ...this.webrtc ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--force-webrtc-ip-handling-policy']].join(','),
+      AGENT_BROWSER_ARGS: [...browserLaunchArgs, '--disable-background-networking', ...this.webrtc ? [] : ['--webrtc-ip-handling-policy=disable_non_proxied_udp', '--force-webrtc-ip-handling-policy']].join(','),
     };
     const opened = await this.agent<{ targetId?: string }>(['open', 'about:blank'], 60_000);
     const { cdpUrl } = await this.agent<{ cdpUrl?: string }>(['get', 'cdp-url'], 15_000);

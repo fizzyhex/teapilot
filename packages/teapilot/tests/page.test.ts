@@ -2,19 +2,19 @@ import { afterAll, afterEach, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createServer, request, type Server } from 'node:http';
 import { connect } from 'node:net';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExecutionPolicy } from '../src/execution/policy.js';
 import { canvasLibrary, encode } from '../src/discord/images.js';
 import { closePages, pageTools } from '../src/agents/page.js';
 import { pickTip } from '../src/agents/tips.js';
-import { findAgentBrowser } from '../src/web/agent-browser.js';
+import { findAgentBrowser, type Runner } from '../src/web/agent-browser.js';
 import { isPublicAddress } from '../src/web/policy.js';
 import { diffScreens } from '../src/web/page/diff.js';
 import { PageHost } from '../src/web/page/host.js';
 import { keyEvent, modifierBits } from '../src/web/page/input.js';
-import { viewportOf } from '../src/web/page/session.js';
+import { PageSession, viewportOf } from '../src/web/page/session.js';
 import { lastViewed } from '../src/web/page/viewed.js';
 import { fixture } from './helpers.js';
 
@@ -86,6 +86,20 @@ it('tunnels to public hosts and refuses tunnels to private ones', async () => {
   expect(await tunnel(`public.test:${port}`)).toBe('HTTP/1.1 200 Connection Established');
   expect(await tunnel('private.test:443')).toBe('HTTP/1.1 403 Forbidden');
   expect(await tunnel('public.test:22')).toBe('HTTP/1.1 403 Forbidden');
+});
+
+it('launches the page browser muted', async () => {
+  const state = await mkdtemp(join(tmpdir(), 'teapilot-page-')); cleanups.push(() => rm(state, { recursive: true, force: true }));
+  const launches: string[] = [];
+  const run: Runner = async (_bin, args, options) => {
+    if (args[0] === 'open') launches.push(options.env.AGENT_BROWSER_ARGS ?? '');
+    throw new Error('no browser in tests');
+  };
+  const session = new PageSession({ bin: 'agent-browser', stateDir: state, name: 'test', files: async () => undefined, run });
+  cleanups.push(() => session.host.close());
+  await expect(session.ensure()).rejects.toThrow('no browser in tests');
+  expect(launches).toHaveLength(1);
+  expect(launches[0]!.split(',')).toContain('--mute-audio');
 });
 
 it('names keys as Chrome dispatches them', () => {

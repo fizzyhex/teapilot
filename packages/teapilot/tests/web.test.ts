@@ -123,7 +123,8 @@ describe('extraction', () => {
 describe('agent-browser', () => {
   it('only ever reaches the page and its .md variant through the mirror', async () => {
     const seen: Array<[string, number]> = [];
-    const run: Runner = async (_bin, args) => {
+    const run: Runner = async (_bin, args, options) => {
+      expect(options.env.AGENT_BROWSER_ARGS?.split(',')).toContain('--mute-audio');
       const url = args[1]!;
       for (const probe of [url, `${url}.md`, `${url}/llms.txt`, url.replace(/\/[^/]+$/, '/llms.txt'), url.replace(/\/[^/]+$/, '/other')]) {
         const response = await fetch(probe); seen.push([probe.slice(url.length - 32) || probe, response.status]);
