@@ -21,9 +21,6 @@ export type SiteFiles = (path: string) => Promise<{ data: Buffer; name: string }
 /** Why a request did not leave the page, as the page's report lists it. */
 export interface Refusal { url: string; reason: string }
 
-/** Requests a page may make: these methods, which only read. */
-export const readingMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
-
 /**
  * The only way the page browser reaches anything. Chrome sends every request here, loopback included, and this
  * serves the site itself at its own address (so the page is a secure context at a stable origin, and root-relative
@@ -75,7 +72,6 @@ export class PageHost {
     if (this.ownHost(url.host)) return await this.serve(url, request, response);
     // Refusals allow any origin, so the page logs the refusal rather than a CORS error on top of it.
     const refused = { 'access-control-allow-origin': '*', 'content-type': 'text/plain' };
-    if (!readingMethods.has(request.method ?? '')) { this.refuse(`${request.method} ${url.href}`, 'only requests that read leave the page'); response.writeHead(403, refused).end(); return; }
     let target: URL, vetted: { address: string; family: 4 | 6 };
     try { target = checkUrl(url.href, this.policy.allowPort); vetted = await vetHost(hostOf(target), this.policy); }
     catch (error) { this.refuse(url.href, error instanceof WebRefusal ? error.message : 'not reachable'); response.writeHead(403, refused).end(); return; }

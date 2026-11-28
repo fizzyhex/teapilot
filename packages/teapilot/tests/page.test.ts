@@ -38,13 +38,13 @@ async function upstreamServer(): Promise<{ server: Server; port: number; seen: s
 }
 
 /** One request through the host, in the absolute form a browser sends a proxy. */
-function viaProxy(host: PageHost, url: string, method = 'GET'): Promise<{ status: number; body: string }> {
+function viaProxy(host: PageHost, url: string, method = 'GET', body?: string): Promise<{ status: number; body: string }> {
   const proxy = new URL(host.origin);
   return new Promise((resolve, reject) => {
-    const req = request({ host: proxy.hostname, port: proxy.port, method, path: url, headers: { host: new URL(url).host } }, res => {
+    const req = request({ host: proxy.hostname, port: proxy.port, method, path: url, headers: { host: new URL(url).host, ...body === undefined ? {} : { 'content-length': Buffer.byteLength(body) } } }, res => {
       let body = ''; res.on('data', chunk => body += chunk); res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
     });
-    req.on('error', reject); req.end();
+    req.on('error', reject); req.end(body);
   });
 }
 
@@ -58,7 +58,7 @@ async function startHost(files: Record<string, string>, upstream: number): Promi
   return host;
 }
 
-it('serves the site at its own origin and passes reading requests to public hosts only', async () => {
+it('serves the site at its own origin and passes requests to public hosts only', async () => {
   const { port, seen } = await upstreamServer();
   const host = await startHost({ 'index.html': '<h1>hi</h1>', 'app/main.js': 'x()' }, port);
   expect(await viaProxy(host, `${host.origin}/`)).toEqual({ status: 200, body: '<h1>hi</h1>' });
@@ -68,11 +68,29 @@ it('serves the site at its own origin and passes reading requests to public host
   expect((await viaProxy(host, `${host.origin}/form`, 'POST')).status).toBe(405);
 
   expect(await viaProxy(host, `http://public.test:${port}/lib.js`)).toEqual({ status: 200, body: 'upstream' });
-  expect((await viaProxy(host, `http://public.test:${port}/collect`, 'POST')).status).toBe(403);
+  expect((await viaProxy(host, `http://public.test:${port}/collect`, 'POST')).status).toBe(200);
+  expect((await viaProxy(host, `http://private.test:${port}/collect`, 'POST')).status).toBe(403);
   expect((await viaProxy(host, 'http://private.test/')).status).toBe(403);
   expect((await viaProxy(host, 'http://localhost:9999/')).status).toBe(403);
-  expect(seen).toEqual(['GET /lib.js']);
-  expect(host.takeRefused().map(entry => entry.url)).toEqual([`POST ${host.origin}/form`, `POST http://public.test:${port}/collect`, 'http://private.test/', 'http://localhost:9999/']);
+  expect(seen).toEqual(['GET /lib.js', 'POST /collect']);
+  expect(host.takeRefused().map(entry => entry.url)).toEqual([`POST ${host.origin}/form`, `http://private.test:${port}/collect`, 'http://private.test/', 'http://localhost:9999/']);
+});
+
+it('forwards request methods, bodies and headers through the public proxy', async () => {
+  const { server, port } = await upstreamServer();
+  server.removeAllListeners('request');
+  server.on('request', async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ method: req.method, body, host: req.headers.host }));
+  });
+  const host = await startHost({}, port);
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    const result = await viaProxy(host, `http://public.test:${port}/api`, method, '{"value":42}');
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.body)).toEqual({ method, body: '{"value":42}', host: `public.test:${port}` });
+  }
 });
 
 it('tunnels to public hosts and refuses tunnels to private ones', async () => {
@@ -148,6 +166,24 @@ it('tips about page_view after a page is written, once page tools are there', ()
 // The rest drives a real browser: it runs where agent-browser and Chrome are installed.
 const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
 const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+it.skipIf(!bin)('allows browser scripts to POST to public sites', { timeout: 120_000 }, async () => {
+  const { server, port } = await upstreamServer();
+  server.removeAllListeners('request');
+  server.on('request', async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.setHeader('content-type', 'text/html');
+    res.end(req.method === 'POST' ? `received ${body}` : '<title>public site</title>');
+  });
+  const f = await fixture(); cleanups.push(f.cleanup);
+  const session = new PageSession({ bin: bin!, stateDir: f.config.stateDir, name: 'test-post', files: async () => undefined, policy: testPolicy(port) });
+  cleanups.unshift(() => session.stop());
+  await session.navigate(`http://public.test:${port}/`, viewportOf(undefined)!);
+  expect(await session.run("return await (await fetch('/api', { method: 'POST', body: 'hello' })).text()", 10_000))
+    .toEqual({ value: 'received hello' });
+  expect(session.takeEvents().refused).toEqual([]);
+});
 
 it.skipIf(!bin)('views a workspace page, runs scripts with real input and reports what went wrong', { timeout: 120_000 }, async () => {
   const f = await fixture(); cleanups.push(closePages, f.cleanup);

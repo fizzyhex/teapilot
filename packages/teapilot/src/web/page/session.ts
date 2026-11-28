@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agentBrowserConfig, agentBrowserEnvironment, agentBrowserJson, browserLaunchArgs, type Runner } from '../agent-browser.js';
 import type { AddressPolicy } from '../policy.js';
 import { Cdp } from './cdp.js';
-import { PageHost, readingMethods, type Refusal, type SiteFiles } from './host.js';
+import { PageHost, type Refusal, type SiteFiles } from './host.js';
 import { helperSource, keyEvent, modifierBits } from './input.js';
 import { pointerLockShim } from './pointer.js';
 import { webrtcGuard } from './webrtc.js';
@@ -68,8 +68,8 @@ const loadTimeoutMs = 15_000;
 /**
  * One browser tab, driven for an agent: agent-browser launches and owns the browser (headless, behind teapilot's
  * page host), and teapilot attaches to the tab over the DevTools protocol to navigate, run scripts with real input,
- * capture screenshots and hear what the page logs, fails to load, or is refused. Only reading requests leave the
- * page: the host checks where each goes, and the tab refuses the rest before they are sent.
+ * capture screenshots and hear what the page logs, fails to load, or is refused. The host checks the destination
+ * of each connection, including HTTPS tunnels.
  */
 export class PageSession {
   readonly host: PageHost;
@@ -139,7 +139,6 @@ export class PageSession {
     const cdp = this.cdp!;
     this.sessions.add(sessionId);
     const enable = [
-      cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, sessionId),
       cdp.send('Runtime.enable', {}, sessionId),
       cdp.send('Network.enable', {}, sessionId),
     ];
@@ -163,13 +162,6 @@ export class PageSession {
       const id = String((params as { sessionId?: string }).sessionId);
       this.sessions.delete(id);
       if (id === this.page) this.page = undefined;
-    });
-    cdp.on('Fetch.requestPaused', (params, sessionId) => {
-      if (!ours(sessionId)) return;
-      const { requestId, request } = params as { requestId: string; request: { method: string; url: string } };
-      if (readingMethods.has(request.method)) { void cdp.send('Fetch.continueRequest', { requestId }, sessionId).catch(() => undefined); return; }
-      this.refuse(`${request.method} ${request.url}`, 'only requests that read leave the page');
-      void cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId).catch(() => undefined);
     });
     cdp.on('Runtime.consoleAPICalled', (params, sessionId) => {
       if (!ours(sessionId)) return;
