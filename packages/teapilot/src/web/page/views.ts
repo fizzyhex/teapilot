@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { shellQuote } from '../../execution/shell.js';
 import type { InputObserver, Point } from './controls.js';
-import type { ViewFrame, ViewMode } from './render-view.mjs';
+import type { ViewFrame, ViewMode, ViewPointer } from './render-view.mjs';
 import type { PageSession } from './session.js';
 
 export const viewModes = ['default', 'before_vs_after', 'diff', 'contact-sheet'] as const satisfies readonly ViewMode[];
@@ -23,7 +23,7 @@ export class PageViews {
   private contactError?: string;
   readonly input: InputObserver;
 
-  constructor(private readonly session: PageSession, private readonly full: boolean, private readonly modes: readonly ViewMode[], private readonly signal: AbortSignal) {
+  constructor(private readonly session: PageSession, private readonly full: boolean, private readonly modes: readonly ViewMode[], private readonly signal: AbortSignal, private readonly previousMouse?: Point) {
     this.input = { mouse: point => { this.mouse = point; } };
     if (modes.includes('before_vs_after') || modes.includes('diff')) {
       this.input.beforeClick = async () => {
@@ -44,13 +44,16 @@ export class PageViews {
   }
 
   get mousePosition(): Point | undefined { return this.mouse; }
+  get pointer(): ViewPointer | undefined {
+    return this.mouse && { ...this.mouse, from: this.previousMouse };
+  }
 
-  frame(shot: { png: Buffer; offset?: Point }): ViewFrame { return viewedFrame(shot, this.mouse); }
+  frame(shot: { png: Buffer; offset?: Point }): ViewFrame { return viewedFrame(shot, this.pointer); }
 
   private async capture(label: string): Promise<ViewFrame> {
-    const mouse = this.mouse;
+    const pointer = this.pointer;
     const shot = await this.session.screenshot(this.full, this.signal);
-    return viewedFrame(shot, mouse, label);
+    return viewedFrame(shot, pointer, label);
   }
 
   /** Capture the initial frame before the script, then sample while its input is running. */
@@ -83,11 +86,14 @@ export class PageViews {
   }
 }
 
-function viewedFrame(shot: { png: Buffer; offset?: Point }, mouse?: Point, label?: string): ViewFrame {
-  const pointer = mouse && shot.offset
-    ? { x: mouse.x + shot.offset.x, y: mouse.y + shot.offset.y, viewport: mouse }
-    : mouse;
-  return { png: shot.png, label, pointer };
+function viewedFrame(shot: { png: Buffer; offset?: Point }, pointer?: ViewPointer, label?: string): ViewFrame {
+  const offset = shot.offset;
+  if (!pointer || !offset) return { png: shot.png, label, pointer };
+  const shift = (point: Point) => ({ x: point.x + offset.x, y: point.y + offset.y });
+  return {
+    png: shot.png, label,
+    pointer: { ...shift(pointer), viewport: { x: pointer.x, y: pointer.y }, from: pointer.from && shift(pointer.from) },
+  };
 }
 
 export async function renderPageFrame(frame: ViewFrame): Promise<Buffer> {

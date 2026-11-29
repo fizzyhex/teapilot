@@ -337,6 +337,9 @@ canvas.addEventListener('click', event => {
   expect(frames).toHaveLength(5);
   expect(await viewPixel(frames.at(-1)!, 643, 407)).toEqual([89, 255, 66, 255]);
   expect(await viewPixel(frames.at(-1)!, 665, 392)).toEqual([21, 21, 27, 255]);
+  expect(await previewOpenPage(f.cwd, 'alice', false)).toEqual(frames.at(-1));
+  const [red, green] = await viewPixel(frames.at(-1)!, 640, 522);
+  expect(green! - red!).toBeGreaterThan(80);
 });
 
 it.skipIf(!bin)('runs saved moves and releases input on completion, timeout and abort', { timeout: 120_000 }, async () => {

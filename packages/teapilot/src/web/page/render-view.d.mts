@@ -2,7 +2,8 @@ import type { Canvas, Image } from '@napi-rs/canvas';
 import type { Point } from './controls.js';
 
 export type ViewMode = 'default' | 'before_vs_after' | 'diff' | 'contact-sheet';
-export interface ViewFrame { png: Buffer; label?: string; pointer?: Point & { viewport?: Point } }
+export type ViewPointer = Point & { from?: Point; viewport?: Point };
+export interface ViewFrame { png: Buffer; label?: string; pointer?: ViewPointer }
 export interface ScreenComparison {
   changed: number;
   box?: { x: number; y: number; width: number; height: number };

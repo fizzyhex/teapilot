@@ -11,7 +11,7 @@ import { CdpTimeout } from '../web/page/cdp.js';
 import type { Point } from '../web/page/controls.js';
 import { diffScreens } from '../web/page/diff.js';
 import type { SiteFiles } from '../web/page/host.js';
-import type { ViewMode } from '../web/page/render-view.mjs';
+import type { ViewMode, ViewPointer } from '../web/page/render-view.mjs';
 import { fullPageLimit, PageSession, viewportOf, type PageEvents, type ScriptResult } from '../web/page/session.js';
 import { noteViewed } from '../web/page/viewed.js';
 import { PageViews, renderPageFrame, savePageViews, viewModes } from '../web/page/views.js';
@@ -38,7 +38,7 @@ export interface PageToolOptions {
   run?: Runner; address?: AddressPolicy;
 }
 
-interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point }
+interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point; pointer?: ViewPointer }
 /** One tab per conversation (or root), kept between turns while it is in use and closed when it is not. */
 const tabs = new Map<string, Open>();
 const closing = new Map<string, Promise<void>>();
@@ -246,7 +246,8 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       const body = script ?? (video ? 'await sleep(3000);' : undefined);
       if (body) result = await session.run(body, Math.min(scriptMs.max, Math.max(1000, (seconds ?? scriptMs.default / 1000) * 1000)), signal, views.input);
     } finally {
-      open.mouse = views.mousePosition;
+      open.pointer = views.pointer;
+      open.mouse = views.mousePosition ?? open.mouse;
       try { if (video) await session.stopRecording(); }
       finally { await views.finish(); }
     }
@@ -273,13 +274,13 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     report.push(`pointer lock: ${states}. moveBy ${session.pointerLockActive ? 'sends camera input' : 'moves the cursor'}.`);
   }
 
-  const scriptHelp = 'the body of an async function run in the page; return a value to see it. use await fill(css selector or element, text) to replace a text field, and await click(css selector, element, "text=Continue", or {x, y} in viewport css pixels; none clicks the centre). use coordinates for controls drawn on a canvas. click also accepts button:has-text("Continue") and uses associated labels for hidden checkboxes and radios. other helpers: move(target, {steps, duration: ms}), moveBy(dx, dy, {steps, duration: ms}) for cursor offsets in css pixels or camera input under pointer lock, mouseDown(button), mouseUp(button), drag(from, to), wheel(dy, target), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), sleep(ms), waitFor(css selector or fn, ms); $ and $$ query by css. held inputs release when the script ends.';
+  const scriptHelp = 'the body of an async function run in the page; return a value to see it. use await fill(css selector or element, text) to replace a text field, and await click(css selector, element, "text=Continue", or {x, y} in viewport css pixels; none clicks the centre). use coordinates for controls drawn on a canvas. click also accepts button:has-text("Continue") and uses associated labels for hidden checkboxes and radios. other helpers: move(target, {steps, duration: ms}), moveBy(dx, dy, {steps, duration: ms}) for cursor offsets in css pixels or camera input under pointer lock, mouseDown(button), mouseUp(button), drag(from, to), wheel(dy, target), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), sleep(ms), waitFor(css selector or fn, ms); $ and $$ query by css. viewport x increases right and y increases down, so positive dy moves an unlocked cursor down. held inputs release when the script ends.';
   const scriptPathParameter = Type.Optional(Type.String({ description: 'run saved javascript from this workspace or .tmp-scratchpad/ path as an async function body. use instead of script.' }));
   const diffParameter = Type.Optional(Type.Boolean({ description: 'compare the screenshot with your last look and report visible changes (default false).' }));
   const observeParameter = Type.Optional(StringEnum(observationModes, { default: 'none', description: 'observation output: inline, scratchpad file, or none.' }));
   const mode = Type.Union(viewModes.map(value => Type.Literal(value)));
   const presentation = Type.Optional(Type.Union([mode, Type.Array(mode, { minItems: 1, maxItems: viewModes.length, uniqueItems: true })], {
-    description: 'observation format: default (screenshot), before_vs_after or diff (first click and 200ms later or after navigation loads), contact-sheet (first 3s). multiple formats go to the scratchpad. mouse input marks the cursor with viewport css coordinates.',
+    description: 'observation format: default (screenshot), before_vs_after or diff (first click and 200ms later or after navigation loads), contact-sheet (first 3s). multiple formats go to the scratchpad. mouse input marks the cursor with viewport css coordinates and a trail from its previous position.',
   }));
   const view: AgentTool = {
     name: 'page_view', label: 'View page',
@@ -329,6 +330,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         let loaded: Awaited<ReturnType<PageSession['navigate']>>;
         open.viewer = undefined;
         open.mouse = undefined;
+        open.pointer = undefined;
         try { loaded = await session.navigate(url ?? `${session.host.origin}/${local!.split('/').map(encodeURIComponent).join('/')}`, viewport); }
         catch (error) {
           if (!(error instanceof CdpTimeout)) throw error;
@@ -392,7 +394,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         const { session } = open;
         if (!session.open) return failed('no page is open: call page_view first.');
         const report: string[] = [], images: ImageContent[] = [];
-        const views = new PageViews(session, false, observe.modes, running);
+        const views = new PageViews(session, false, observe.modes, running, open.mouse);
         let scriptOk: boolean;
         try { scriptOk = await act(open, script, args.seconds, file?.video ? file.path : undefined, report, running, views); }
         catch (error) {
@@ -428,7 +430,7 @@ export async function previewOpenPage(key: string, viewer: string, operator: boo
     if (open.cancel.signal.aborted || !open.session.open || !open.viewer || (open.viewer !== viewer && !operator)) return undefined;
     keep(open);
     const { png } = await open.session.screenshot();
-    const frame = await renderPageFrame({ png, pointer: open.mouse });
+    const frame = await renderPageFrame({ png, pointer: open.pointer });
     return open.cancel.signal.aborted ? undefined : frame;
   });
 }

@@ -1,14 +1,41 @@
 import canvas from '@napi-rs/canvas';
 
 const { createCanvas, loadImage } = canvas;
+const green = '#59ff42';
+const outline = '#15151b';
+
+function trail(context, from, x, y, scale) {
+  if (!from) return;
+  const startX = from.x * scale, startY = from.y * scale;
+  if (startX === x && startY === y) return;
+  context.save();
+  context.globalAlpha = 0.75;
+  context.setLineDash([7, 5]);
+  context.beginPath();
+  context.moveTo(startX, startY);
+  context.lineTo(x, y);
+  context.lineWidth = 4;
+  context.strokeStyle = outline;
+  context.stroke();
+  context.lineWidth = 2;
+  context.strokeStyle = green;
+  context.stroke();
+  context.setLineDash([]);
+  context.beginPath();
+  context.arc(startX, startY, 4, 0, 2 * Math.PI);
+  context.fillStyle = outline;
+  context.fill();
+  context.lineWidth = 1.5;
+  context.stroke();
+  context.restore();
+}
 
 function pointer(context, point, width, height, scale = 1) {
   if (!point) return;
   const x = point.x * scale, y = point.y * scale;
   if (x < 0 || y < 0 || x >= width || y >= height) return;
+  trail(context, point.from, x, y, scale);
   context.save();
-  const green = '#59ff42';
-  const outline = '#15151b';
   context.beginPath();
   context.moveTo(x, y);
   context.lineTo(x, y + 19);
