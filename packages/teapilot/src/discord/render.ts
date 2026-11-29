@@ -77,6 +77,7 @@ export class StatusCard {
   private answer = '';
   private reasoned = 0;
   private frame = 0;
+  private outputTokensPerSecond?: number;
   private readonly started: number;
   /** Set by `summary`: the turn is over and its clock stops. */
   private ended?: number;
@@ -88,6 +89,12 @@ export class StatusCard {
 
   /** Returns whether the card changed. */
   push(event: HostEvent): boolean {
+    const rate = event.outputTokensPerSecond;
+    if (event.type === 'usage' && event.stage === 'inference' && typeof rate === 'number' && Number.isFinite(rate) && rate >= 0) {
+      if (rate === this.outputTokensPerSecond) return false;
+      this.outputTokensPerSecond = rate;
+      return true;
+    }
     if (event.type === 'tool_execution_start') { this.phase = 'running'; this.running = this.redact(describeTool(event)); this.answer = ''; return true; }
     if (event.type === 'tool_execution_end') { this.phase = 'thinking'; this.running = undefined; this.steps.push({ tool: this.redact(describeTool(event)) }); return true; }
     if (event.type === 'text' && typeof event.text === 'string') { this.phase = 'writing'; this.answer = (this.answer + event.text).slice(-2000); return true; }
@@ -119,9 +126,13 @@ export class StatusCard {
   /** The heartbeat: moves the card on when nothing else has, so it never looks stuck. */
   tick(): void { this.frame++; }
 
+  private speed(): string {
+    return this.outputTokensPerSecond === undefined ? '' : ` ⋮ ${this.outputTokensPerSecond} tp/s`;
+  }
+
   render(): string {
     const label = this.phase === 'running' && this.running ? `⚙️ running ${escapeMarkdown(this.running.slice(0, 120))}` : phases[this.phase];
-    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} · ${elapsed(this.now() - this.started)}`;
+    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} ⋮ ${elapsed(this.now() - this.started)}${this.speed()}`;
     const last = this.steps.at(-1);
     const preview = this.phase === 'writing' && this.answer.trim() ? `-# ${escapeMarkdown(tail(this.redact(this.answer), 160))}`
       : this.phase === 'thinking' && last && 'reasoning' in last && last.reasoning.trim() ? `-# 💭 ${escapeMarkdown(tail(last.reasoning, 160))}` : undefined;
@@ -129,7 +140,7 @@ export class StatusCard {
     let shown = tools.slice(-(this.options.maxSteps ?? 8));
     const ongoing = [...this.tasks].filter(([, task]) => task.state !== 'verified' && task.state !== 'cancelled')
       .map(([id, task]) => {
-        const title = `-# ${taskIcons[task.state] ?? '♟️'} ${id} ${escapeMarkdown(task.label.slice(0, 60))}${task.junior ? ` · ${escapeMarkdown(task.junior)}` : ''} · ${task.state.replaceAll('_', ' ')}`;
+        const title = `-# ${taskIcons[task.state] ?? '♟️'} ${id} ${escapeMarkdown(task.label.slice(0, 60))}${task.junior ? ` ⋮ ${escapeMarkdown(task.junior)}` : ''} ⋮ ${task.state.replaceAll('_', ' ')}`;
         if (task.state !== 'blocked') return title;
         const reason = escapeMarkdown(tail(task.blocker?.reason ?? 'reason not recorded', 160));
         const next = task.blocker?.next ? `\n-# ${task.blocker.needsInput ? 'needs your input' : 'next'}: ${escapeMarkdown(tail(task.blocker.next, 160))}` : task.blocker?.needsInput ? '\n-# needs your input' : '';
@@ -144,7 +155,7 @@ export class StatusCard {
 
   private facts(status: string): string {
     const count = this.steps.filter(step => 'tool' in step).length;
-    return `${status} · ${count} step${count === 1 ? '' : 's'} · ${elapsed((this.ended ?? this.now()) - this.started)}`;
+    return `${status} ⋮ ${count} step${count === 1 ? '' : 's'} ⋮ ${elapsed((this.ended ?? this.now()) - this.started)}${this.speed()}`;
   }
   /** The card once the turn has ended: one line, with the whole log behind Details. */
   summary(result: { status: string; spentUsd: number; requestId?: string; interruption?: Interruption }): string {
@@ -155,14 +166,14 @@ export class StatusCard {
   /** Every step, with the reasoning between them; attached as a file when too long for a message. */
   details(status: string): CardReply {
     const { steps } = this;
-    const title = `**Turn details** · ${this.facts(status)}`;
+    const title = `**Turn details** ⋮ ${this.facts(status)}`;
     const diagnostics = this.result ? [
       `accounted $${this.result.spentUsd.toFixed(6)}`,
       this.result.requestId ? `request ${escapeMarkdown(this.redact(this.result.requestId))}` : undefined,
       this.result.interruption ? this.redact(interruptionDetails(this.result.interruption)) : undefined,
     ].filter(Boolean).join('\n') : '';
     const tasks = [...this.tasks].filter(([, task]) => task.state !== 'verified' && task.state !== 'cancelled').map(([id, task]) => {
-      const title = `${id} ${task.label} · ${task.state.replaceAll('_', ' ')}`;
+      const title = `${id} ${task.label} ⋮ ${task.state.replaceAll('_', ' ')}`;
       if (task.state !== 'blocked') return title;
       const next = task.blocker?.next ? `\n${task.blocker.needsInput ? 'needs your input' : 'next'}: ${task.blocker.next}` : task.blocker?.needsInput ? '\nneeds your input' : '';
       return `${title}... ${task.blocker?.reason ?? 'reason not recorded'}${next}`;

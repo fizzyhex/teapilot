@@ -44,7 +44,7 @@ function discord() {
 }
 /** An operator, a whitelisted user, and anyone else. */
 const access = { roleOf: (id: string) => ({ op: 'operator', bob: 'user' } as const)[id as 'op' | 'bob'], adminFor: () => undefined, callerFor: () => () => ({ permissions: [] }) } as unknown as AccessStore;
-const finished = (cards: Array<{ text: string }>) => vi.waitFor(() => expect(cards.at(-1)?.text).toMatch(/^-# (Result: |stopped · )/));
+const finished = (cards: Array<{ text: string }>) => vi.waitFor(() => expect(cards.at(-1)?.text).toMatch(/^-# (Result: |stopped ⋮ )/));
 
 function conversation(overrides: Partial<ConversationOptions> & Pick<ConversationOptions, 'transport'>) {
   const controller = new AbortController();
@@ -68,8 +68,8 @@ it('runs a turn per message, posts the redacted answer, then collapses the statu
   await finished(cards);
   expect(run.mock.calls[0]![0]).toMatchObject({ prompt: 'What does this repo do?', mode: 'ask' });
   expect(sent).toEqual(['Done with [REDACTED].']);
-  expect(cards[0]!.text).toMatch(/^🫖 thinking\.+ · 0s$/);
-  expect(cards.at(-1)!.text).toBe('-# Result: completed · 0 steps · 0s');
+  expect(cards[0]!.text).toMatch(/^🫖 thinking\.+ ⋮ 0s$/);
+  expect(cards.at(-1)!.text).toBe('-# Result: completed ⋮ 0 steps ⋮ 0s');
   expect(cards.at(-1)!.controls.press('details', 'anyone').text).toContain('accounted $0.000000\nrequest req-1');
   // Stop goes with the turn; Details stays.
   expect(cards[0]!.controls.stop).toBe(true);
@@ -276,10 +276,27 @@ it('shows steps, the running tool and the answer being written, and keeps the wh
   chat.push('why does it fail?');
   await vi.waitFor(() => expect(release).toBeDefined());
   expect(cards.at(-1)!.text.split('\n').slice(1)).toEqual(['-# shell: npm test — failed', '-# The \\*\\*store\\*\\* drops \\[REDACTED\\]']);
-  expect(press('details', 'anyone').text).toMatch(/^\*\*Turn details\*\* · running · 1 step · \d+s\n- shell: npm test — failed$/);
+  expect(press('details', 'anyone').text).toMatch(/^\*\*Turn details\*\* ⋮ running ⋮ 1 step ⋮ \d+s\n- shell: npm test — failed$/);
   release!();
   await finished(cards);
-  expect(cards.at(-1)!.text).toMatch(/^-# Result: completed · 1 step · /);
+  expect(cards.at(-1)!.text).toMatch(/^-# Result: completed ⋮ 1 step ⋮ /);
+});
+
+it('keeps the latest measured output speed on the running and completed status card', async () => {
+  const { cards, transport, press } = discord();
+  const run: ConversationOptions['run'] = async (_request, { onEvent }) => {
+    onEvent?.({ type: 'usage', stage: 'inference', outputTokensPerSecond: 80.8 });
+    await vi.waitFor(() => expect(cards.at(-1)?.text).toMatch(/^🫖 thinking\.+ ⋮ \d+s ⋮ 80\.8 tp\/s$/));
+    onEvent?.({ type: 'usage', stage: 'inference', outputTokensPerSecond: 74.2 });
+    onEvent?.({ type: 'usage', stage: 'inference' });
+    onEvent?.({ type: 'usage', stage: 'routing', outputTokensPerSecond: 100 });
+    return result;
+  };
+  const { chat } = conversation({ transport, run, progressIntervalMs: 1 });
+  chat.push('check this');
+  await finished(cards);
+  expect(cards.at(-1)?.text).toMatch(/^-# Result: completed ⋮ 0 steps ⋮ \d+s ⋮ 74\.2 tp\/s$/);
+  expect(press('details', 'anyone').text).toContain('74.2 tp/s');
 });
 
 it('streams reasoning onto the card and keeps it, between the steps, in Details', async () => {
@@ -313,7 +330,7 @@ it('lets the person who asked, or an operator, stop the turn from its card', asy
   expect(press('stop', 'bob').text).toBe('stopping…');
   await finished(cards);
   expect(sent).toEqual([]);
-  expect(cards.at(-1)!.text).toMatch(/^-# stopped · /);
+  expect(cards.at(-1)!.text).toMatch(/^-# stopped ⋮ /);
   expect(press('stop', 'op').text).toBe('This turn is already ending.');
 });
 
@@ -331,7 +348,7 @@ it.each(['button', 'command'])('acknowledges a %s stop with edits without a fail
   else chat.push('/stop', { sender: 'bob' });
   await finished(cards);
   expect(sent).toEqual(['stopped — edits to `[REDACTED].md` are still there.\n\n-# those edits haven’t been checked.']);
-  expect(cards.at(-1)!.text).toMatch(/^-# stopped · /);
+  expect(cards.at(-1)!.text).toMatch(/^-# stopped ⋮ /);
   expect(press('details', 'bob').text).toContain('edited `[REDACTED].md` (2 KB)');
   expect(press('details', 'bob').text).not.toContain('secret-token');
 });
