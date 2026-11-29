@@ -67,24 +67,37 @@ export function turnSteps(messages: Message[]): Message[] {
 /** Cut to `limit`, never through the middle of an emoji. */
 const clip = (text: string, limit: number) => text.length > limit ? `${text.slice(0, /[\uD800-\uDBFF]/.test(text[limit - 1] ?? '') ? limit - 1 : limit)}…[clipped]` : text;
 
+const resultControls = new Set(['task_state', 'report', 'artifact_read', 'request_escalation', 'request_capabilities', 'file_send']);
+type ResultContent = string | Array<{ type: string; text?: string }>;
+
+function toolEvidence(message: Message) {
+  if (message.role !== 'toolResult' && (message as { role?: string }).role !== 'tool') return;
+  const { toolName, name, content, isError } = message as unknown as { toolName?: string; name?: string; content: ResultContent; isError?: boolean };
+  const tool = toolName ?? name ?? '';
+  if (resultControls.has(tool) || tool.startsWith('access_') || tool.startsWith('play_') || tool.startsWith('teachat_')) return;
+  return { raw: content, isError, cost: (content: ResultContent) => estimateValueTokens({ role: message.role, toolName: tool, content, isError }) + 16 };
+}
+
+export function recentResultTokens(messages: Message[]): number {
+  return messages.reduce((total, message) => {
+    const result = toolEvidence(message);
+    return total + (result ? result.cost(result.raw) : 0);
+  }, 0);
+}
+
 /** Bound the aggregate raw tool evidence by actual estimated tokens, newest first, without losing tool pairings. */
 export function fitRecentResults(messages: Message[], budget: number): Message[] {
   let changed = false;
   const result = [...messages];
-  const controls = new Set(['task_state', 'report', 'artifact_read', 'request_escalation', 'request_capabilities', 'file_send']);
-  const eligible: Array<{ index: number; cost: (content: string | Array<{ type: string; text?: string }>) => number; raw: string | Array<{ type: string; text?: string }>; candidate: (limit: number) => string | Array<{ type: string; text?: string }>; totalChars: number; minimumCost: number }> = [];
+  const eligible: Array<{ index: number; cost: (content: ResultContent) => number; raw: ResultContent; candidate: (limit: number) => ResultContent; totalChars: number; minimumCost: number }> = [];
   for (let index = 0; index < messages.length; index++) {
-    const message = messages[index]!;
-    if (message.role !== 'toolResult' && (message as { role?: string }).role !== 'tool') continue;
-    const meta = message as unknown as { toolName?: string; name?: string; isError?: boolean; content: string | Array<{ type: string; text?: string }> };
-    const tool = meta.toolName ?? meta.name ?? '';
-    if (controls.has(tool) || tool.startsWith('access_') || tool.startsWith('play_') || tool.startsWith('teachat_')) continue;
-    const raw = meta.content;
+    const evidence = toolEvidence(messages[index]!);
+    if (!evidence) continue;
+    const { raw, cost, isError } = evidence;
     const texts = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw.map(part => part.type === 'text' ? part.text ?? '' : '') : [];
-    const cost = (content: typeof raw) => estimateValueTokens({ role: message.role, toolName: tool, content, isError: meta.isError }) + 16;
     const notes = texts.flatMap(text => [...text.matchAll(savedLine)].map(match => match[0]));
     const notices = texts.flatMap(text => text.split('\n').filter(line => /task state was not saved/i.test(line)));
-    const error = meta.isError ? texts.flatMap(text => text.replace(savedLine, '').split('\n').filter(Boolean))[0]?.slice(0, 240) : undefined;
+    const error = isError ? texts.flatMap(text => text.replace(savedLine, '').split('\n').filter(Boolean))[0]?.slice(0, 240) : undefined;
     const bodies = texts.map(text => text.replace(savedLine, '').split('\n').filter(line => !/task state was not saved/i.test(line)).join('\n').trim());
     const totalChars = bodies.reduce((total, text) => total + text.length, 0);
     const suffix = [...notes, ...notices, ...(error ? [`Tool error: ${error}`] : totalChars ? ['[older result excerpt shortened; reread the source or saved output for details]'] : [])].join('\n');

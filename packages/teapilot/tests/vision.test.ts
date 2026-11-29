@@ -174,11 +174,11 @@ it('keeps uploads and the three newest tool pictures, including within a single 
   const kept = withoutOldPictures(messages);
   expect(kept[0]).toBe(user);
   expect(kept.at(-1)).toMatchObject({ content: [
-    { type: 'text', text: 'read b' }, { type: 'text', text: expect.stringContaining('no longer shown') },
+    { type: 'text', text: 'read b' }, { type: 'text', text: expect.stringContaining('pruned to save context') },
     picture('c'), picture('d'), { type: 'text', text: 'still here' }, picture('e'),
   ] });
   expect(kept[2]).toMatchObject({ content: [
-    { type: 'text', text: 'read a' }, { type: 'text', text: expect.stringContaining('no longer shown') },
+    { type: 'text', text: 'read a' }, { type: 'text', text: expect.stringContaining('pruned to save context') },
   ] });
   // The same array comes back when nothing is cut, and the originals are never changed.
   expect(withoutOldPictures(kept)).toBe(kept);
@@ -229,4 +229,32 @@ it('prunes after 25 model turns when fewer tools have run', async () => {
     workspace: f.workspace, scratch: f.store.scratch('dm:1') });
   expect(result).toMatchObject({ success: true, turns: 26, toolCalls: 4 });
   expect(counts).toEqual([0, ...Array(24).fill(4), 3]);
+});
+
+it('preserves the llama.cpp prompt between batched history trims', async () => {
+  const requests: Array<{ messages: unknown[] }> = [];
+  const f = await setup((body, _req, res) => {
+    requests.push(body);
+    const turn = requests.length;
+    completion(res, turn <= 13
+      ? { reasoning: `reasoning for call [${turn}]`, tool: { name: 'read', arguments: { path: 'tree.png' } } }
+      : { text: 'done' });
+  });
+  Object.assign(f.config.models.capable, { provider: 'llamacpp', contextTokens: 131072 });
+  await f.store.save('dm:1', 'tree.png', await png(), 'op');
+  const result = await runAttempt({ ...f, ...f.base, prompt: 'compare the images', activePermissions: ['inference'],
+    workspace: f.workspace, scratch: f.store.scratch('dm:1') });
+  expect(result).toMatchObject({ success: true, toolCalls: 13 });
+
+  const rewrites = requests.slice(1).flatMap((request, index) => {
+    const previous = requests[index]!;
+    return JSON.stringify(request.messages.slice(0, previous.messages.length)) === JSON.stringify(previous.messages) ? [] : [index + 1];
+  });
+  expect(rewrites).toHaveLength(1);
+  const trim = rewrites[0]!;
+  expect(sentPictures(requests[trim - 1]!)).toHaveLength(trim - 1);
+  expect(sentPictures(requests[trim]!)).toHaveLength(3);
+  expect(JSON.stringify(requests[trim - 1])).toContain('reasoning for call [1]');
+  expect(JSON.stringify(requests[trim])).not.toContain('reasoning for call [1]');
+  expect(JSON.stringify(requests[trim + 1])).toContain(`reasoning for call [${trim + 1}]`);
 });
