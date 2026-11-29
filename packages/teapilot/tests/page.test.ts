@@ -16,6 +16,7 @@ import { pickTip } from '../src/agents/tips.js';
 import { sessionTools } from '../src/agents/tools.js';
 import { findAgentBrowser, type Runner } from '../src/web/agent-browser.js';
 import { isPublicAddress } from '../src/web/policy.js';
+import { PageBrowser } from '../src/web/page/browser.js';
 import { Cdp, CdpTimeout } from '../src/web/page/cdp.js';
 import { diffScreens } from '../src/web/page/diff.js';
 import { PageHost } from '../src/web/page/host.js';
@@ -119,9 +120,8 @@ it('launches the page browser muted', async () => {
     if (args[0] === 'open') launches.push(options.env.AGENT_BROWSER_ARGS ?? '');
     throw new Error('no browser in tests');
   };
-  const session = new PageSession({ bin: 'agent-browser', stateDir: state, name: 'test', files: async () => undefined, run });
-  cleanups.push(() => session.host.close());
-  await expect(session.ensure()).rejects.toThrow('no browser in tests');
+  const browser = new PageBrowser({ bin: 'agent-browser', stateDir: state, name: 'test', files: async () => undefined, run });
+  await expect(browser.ensure()).rejects.toThrow('no browser in tests');
   expect(launches).toHaveLength(1);
   expect(launches[0]!.split(',')).toContain('--mute-audio');
 });
@@ -191,6 +191,62 @@ it('tips about page_view after a page is written, once page tools are there', ()
 // The rest drives a real browser: it runs where agent-browser and Chrome are installed.
 const bin = await findAgentBrowser(join(homedir(), '.teapilot')).catch(() => undefined);
 const ffmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+it.skipIf(!bin)('keeps an inbox session and an unfinished signup in separate tabs across turns', { timeout: 120_000 }, async () => {
+  const { server, port } = await upstreamServer();
+  const f = await fixture(); cleanups.unshift(closePages); cleanups.push(f.cleanup);
+  server.removeAllListeners('request');
+  server.on('request', (req, res) => {
+    res.setHeader('content-type', 'text/html');
+    if (req.url === '/inbox') {
+      res.setHeader('Set-Cookie', 'signed_in=yes; HttpOnly; Path=/');
+      res.end('<title>Inbox</title><a id="message" href="/message" target="_blank" rel="noopener">Verification message</a>');
+    } else if (req.url === '/message') {
+      res.end(`<title>Verification message</title><h1>${req.headers.cookie === 'signed_in=yes' ? 'Code 4829' : 'Sign in'}</h1>
+<script>window.guardedOnLoad = Boolean(globalThis.RTCPeerConnection?.__teapilot)</script>`);
+    } else {
+      res.end('<title>Signup</title><label>Name <input id="name"></label><label>Code <input id="code"></label>');
+    }
+  });
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, undefined, true);
+  const options = { policy, bin: bin!, stateDir: f.config.stateDir, vision: false, address: testPolicy(port), tabKey: 'signup-conversation' };
+  const [view, act, tabs] = pageTools(options);
+  expect((await tabs!.execute('empty', { action: 'list' })).details).toEqual({ tabs: [] });
+  expect((await view!.execute('inbox', { path: `http://mail.test:${port}/inbox`, new_tab: true })).details).toMatchObject({ tab: '1' });
+  expect((await view!.execute('signup', { path: `http://signup.test:${port}/signup`, new_tab: true })).details).toMatchObject({ tab: '2' });
+  await act!.execute('draft', { script: "await fill('#name', 'Alice'); window.draft = 1;" });
+
+  const [, nextAct, nextTabs] = pageTools(options);
+  expect((await nextTabs!.execute('list', { action: 'list' })).details).toMatchObject({
+    tabs: [{ id: '1', title: 'Inbox', active: false }, { id: '2', title: 'Signup', active: true }],
+  });
+  await nextTabs!.execute('inbox', { action: 'select', tab: '1' });
+  expect((await nextAct!.execute('open-message', { script: "await click('#message');" })).content[0])
+    .toMatchObject({ text: expect.stringContaining('opened tab 3') });
+  await nextTabs!.execute('message', { action: 'select', tab: '3' });
+  const message = await nextAct!.execute('read', { observe: 'inline', script: 'return window.guardedOnLoad' });
+  expect(message.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
+  expect(message.content[0]).toMatchObject({ text: expect.stringContaining('Code 4829') });
+
+  await nextTabs!.execute('signup', { action: 'select', tab: '2' });
+  const completed = await nextAct!.execute('enter-code', {
+    script: "await fill('#code', '4829'); return window.draft + ':' + $('#name').value + ':' + $('#code').value;",
+  });
+  expect(completed.content[0]).toMatchObject({ text: 'script returned: 1:Alice:4829' });
+  expect((await nextTabs!.execute('close-message', { action: 'close', tab: '3' })).details).toMatchObject({
+    tabs: [{ id: '1', active: false }, { id: '2', active: true }],
+  });
+  expect((await nextTabs!.execute('missing', { action: 'select', tab: '3' })).details).toMatchObject({ outcome: { failed: true } });
+  expect((await nextTabs!.execute('close-signup', { action: 'close' })).details).toMatchObject({ tabs: [{ id: '1', active: true }] });
+  expect((await nextTabs!.execute('close-inbox', { action: 'close' })).details).toEqual({ tabs: [] });
+  const reopened = await view!.execute('reopen', { path: `http://mail.test:${port}/message`, observe: 'inline' });
+  expect(reopened.details).toMatchObject({ tab: '4' });
+  expect(reopened.content[0]).toMatchObject({ text: expect.stringContaining('Code 4829') });
+
+  const [isolated] = pageTools({ ...options, tabKey: 'other-conversation' });
+  const other = await isolated!.execute('separate', { path: `http://mail.test:${port}/message`, observe: 'inline' });
+  expect(other.content[0]).toMatchObject({ text: expect.stringContaining('Sign in') });
+});
 
 async function viewPixel(png: Buffer, x: number, y: number): Promise<number[]> {
   const { createCanvas, loadImage } = await canvasLibrary();
@@ -558,8 +614,10 @@ it.skipIf(!bin)('allows browser scripts to POST to public sites', { timeout: 120
     res.end(req.method === 'POST' ? `received ${body}` : '<title>public site</title>');
   });
   const f = await fixture(); cleanups.push(f.cleanup);
-  const session = new PageSession({ bin: bin!, stateDir: f.config.stateDir, name: 'test-post', files: async () => undefined, policy: testPolicy(port) });
-  cleanups.unshift(() => session.stop());
+  const browser = new PageBrowser({ bin: bin!, stateDir: f.config.stateDir, name: 'test-post', files: async () => undefined, policy: testPolicy(port) });
+  cleanups.unshift(() => browser.stop());
+  await browser.ensure();
+  const session = browser.current!;
   await session.navigate(`http://public.test:${port}/`, viewportOf(undefined)!);
   expect(await session.run("return await (await fetch('/api', { method: 'POST', body: 'hello' })).text()", 10_000))
     .toEqual({ value: 'received hello' });

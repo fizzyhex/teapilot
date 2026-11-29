@@ -7,13 +7,14 @@ import { PolicyDenied, within, type ExecutionPolicy } from '../execution/policy.
 import { modelImage, modelImageSize } from '../workspace/images.js';
 import { checkUrl, WebRefusal, type AddressPolicy } from '../web/policy.js';
 import type { Runner } from '../web/agent-browser.js';
+import { PageBrowser } from '../web/page/browser.js';
 import { CdpTimeout } from '../web/page/cdp.js';
 import type { Point } from '../web/page/controls.js';
 import { diffScreens } from '../web/page/diff.js';
 import type { SiteFiles } from '../web/page/host.js';
 import type { ViewportImage } from '../web/page/input.js';
 import type { ViewMode, ViewPointer } from '../web/page/render-view.mjs';
-import { fullPageLimit, PageSession, viewportOf, type PageEvents, type ScriptResult } from '../web/page/session.js';
+import { fullPageLimit, viewportOf, type PageSession, type PageEvents, type ScriptResult } from '../web/page/session.js';
 import { noteViewed } from '../web/page/viewed.js';
 import { PageViews, renderPageFrame, savePageViews, viewModes } from '../web/page/views.js';
 
@@ -39,50 +40,60 @@ export interface PageToolOptions {
   run?: Runner; address?: AddressPolicy;
 }
 
-interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point; pointer?: ViewPointer; image?: ViewportImage }
-/** One tab per conversation (or root), kept between turns while it is in use and closed when it is not. */
-const tabs = new Map<string, Open>();
+interface Open { session: PageSession; shots: Map<string, Buffer>; viewer?: string; mouse?: Point; pointer?: ViewPointer; image?: ViewportImage }
+interface OpenBrowser { browser: PageBrowser; cancel: AbortController; timer?: NodeJS.Timeout; diffs: number; key: string; root: string }
+const browsers = new Map<string, OpenBrowser>();
+const observations = new WeakMap<PageSession, Open>();
+
+function tabState(session: PageSession): Open {
+  let state = observations.get(session);
+  if (!state) {
+    state = { session, shots: new Map(), viewer: session.opener && observations.get(session.opener)?.viewer };
+    observations.set(session, state);
+  }
+  return state;
+}
 const closing = new Map<string, Promise<void>>();
 const held = new Map<string, number>();
 const idleMs = 15 * 60_000;
 const scriptMs = { default: 10_000, max: 60_000 };
 const videoTypes = new Set(['.webp', '.mp4', '.webm']);
 
-function keep(open: Open): void {
+function keep(open: OpenBrowser): void {
   clearTimeout(open.timer);
   if (held.has(open.key)) return;
   open.timer = setTimeout(() => void closePage(open.key), idleMs);
   open.timer.unref();
 }
-/** Keeps the tab through a whole request, including checkpoint decisions and all successor agents. */
+/** Keeps the browser through a whole request, including checkpoint decisions and all successor agents. */
 export function holdPage(key: string): () => void {
   held.set(key, (held.get(key) ?? 0) + 1);
-  clearTimeout(tabs.get(key)?.timer);
+  clearTimeout(browsers.get(key)?.timer);
   return () => {
     const remaining = (held.get(key) ?? 1) - 1;
     if (remaining) held.set(key, remaining);
     else {
       held.delete(key);
-      const tab = tabs.get(key);
-      if (tab) keep(tab);
+      const open = browsers.get(key);
+      if (open) keep(open);
     }
   };
 }
 /** Gives up the conversation's browser, including any queued input. */
 export async function closePage(key: string): Promise<void> {
-  const open = tabs.get(key);
+  const open = browsers.get(key);
   if (!open) return await closing.get(key);
-  tabs.delete(key);
+  browsers.delete(key);
   clearTimeout(open.timer);
   open.cancel.abort();
-  const done = Promise.all([closing.get(key), open.session.exclusive(() => open.session.stop())]).then(() => undefined);
+  const done = Promise.all([closing.get(key), open.browser.exclusive(() => open.browser.stop())]).then(() => undefined);
   closing.set(key, done);
   try { await done; }
   finally { if (closing.get(key) === done) closing.delete(key); }
 }
 /** Closes every tab; for shutdown and tests. */
 export async function closePages(): Promise<void> {
-  await Promise.all([...new Set([...tabs.keys(), ...closing.keys()])].map(closePage));
+  await Promise.all([...new Set([...browsers.keys(), ...closing.keys()])].map(closePage));
 }
 
 /** The files of `root` as a page loads them: what the policy lets the agent read, a folder meaning its index.html. */
@@ -105,13 +116,13 @@ function siteFiles(policy: ExecutionPolicy): SiteFiles {
 
 const pageKey = (options: PageToolOptions) => options.tabKey ?? options.scratch ?? options.policy.root;
 
-function tabFor(options: PageToolOptions): Open {
+function browserFor(options: PageToolOptions): OpenBrowser {
   const key = pageKey(options);
-  let open = tabs.get(key);
+  let open = browsers.get(key);
   if (!open) {
     const name = `teapilot-page-${randomUUID()}`;
-    open = { key, root: options.policy.root, cancel: new AbortController(), shots: new Map(), diffs: 0, session: new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc }) };
-    tabs.set(key, open);
+    open = { key, root: options.policy.root, cancel: new AbortController(), diffs: 0, browser: new PageBrowser({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc, onTab: tabState }) };
+    browsers.set(key, open);
   }
   keep(open);
   return open;
@@ -143,11 +154,7 @@ function eventLines(events: PageEvents, session: PageSession): string[] {
   return lines;
 }
 
-/**
- * The browser tools: page_view opens a page and reports what it looks like and what went wrong, and page_act runs
- * the agent's own JavaScript in it, with helpers for real input. Both keep the same tab, so a page can be loaded once
- * and then played, filled in or inspected step by step.
- */
+/** Browser tools for navigating, inspecting and driving the conversation's tabs. */
 export function pageTools(options: PageToolOptions): AgentTool[] {
   const { policy, vision } = options;
   const scriptSource = async (script: string | undefined, path: string | undefined): Promise<string | undefined> => {
@@ -159,7 +166,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     if (!info.isFile() || info.size > 1_000_000) throw new Error('script_path needs a file up to 1 MB');
     return await readFile(file, 'utf8');
   };
-  const toolSignal = (open: Open, signal?: AbortSignal) => signal ? AbortSignal.any([open.cancel.signal, signal]) : open.cancel.signal;
+  const toolSignal = (open: OpenBrowser, signal?: AbortSignal) => signal ? AbortSignal.any([open.cancel.signal, signal]) : open.cancel.signal;
   const scratch = options.scratch ?? policy.scratch;
   const scratchRequired = () => failed('saved observations need an enabled scratchpad.');
   function observation(observe: ObservationMode, presentation: ViewMode | ViewMode[] = 'default') {
@@ -170,7 +177,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
   }
 
   /** Capture a raw screenshot, optionally comparing it with the last one of the same page. */
-  async function look(open: Open, full: boolean, compare: boolean, report: string[], signal: AbortSignal): Promise<Awaited<ReturnType<PageSession['screenshot']>> | undefined> {
+  async function look(open: Open, owner: OpenBrowser, full: boolean, compare: boolean, report: string[], signal: AbortSignal): Promise<Awaited<ReturnType<PageSession['screenshot']>> | undefined> {
     const { session } = open;
     let shot: Awaited<ReturnType<PageSession['screenshot']>>;
     try { shot = await session.screenshot(full, signal); }
@@ -190,7 +197,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       else if (diff?.box) {
         let where = '';
         if (diff.image && options.scratch) {
-          const file = join(options.scratch, 'views', `diff-${++open.diffs}.png`);
+          const file = join(options.scratch, 'views', `diff-${++owner.diffs}.png`);
           await mkdir(dirname(file), { recursive: true });
           await writeFile(file, diff.image).then(() => { where = `; red marks changes in the diff overlay ${shown(policy, file)}`; }, () => undefined);
         }
@@ -288,11 +295,18 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
   const presentation = Type.Optional(Type.Union([mode, Type.Array(mode, { minItems: 1, maxItems: viewModes.length, uniqueItems: true })], {
     description: 'observation format: default (screenshot), before_vs_after or diff (first click and 200ms later or after navigation loads), contact-sheet (first 3s). multiple formats go to the scratchpad. mouse input marks the cursor with viewport css coordinates and a trail from its previous position.',
   }));
+  async function reportNewTabs(browser: PageBrowser, before: number, report: string[]): Promise<void> {
+    if (browser.lastTab === before) return;
+    const added = (await browser.list().catch(() => [])).filter(tab => Number(tab.id) > before);
+    if (added.length) report.push(`opened ${added.map(tab => `tab ${tab.id} (${tab.url || 'loading'})`).join(', ')}. use page_tabs to select one.`);
+  }
+
   const view: AgentTool = {
     name: 'page_view', label: 'View page',
-    description: `open a ${policy.own ? 'workspace' : 'repository'} page (served over http from its root) or public http(s) url in a headless browser. reports js errors, console output and failed requests. use page_act to inspect without reloading. pages can make requests to public urls, including POST; private networks are unreachable.`,
+    description: `open a ${policy.own ? 'workspace' : 'repository'} page (served over http from its root) or public http(s) url in a headless browser. reports js errors, console output and failed requests. use new_tab to keep the current page open, page_tabs to switch, and page_act to inspect without reloading. pages can make requests to public urls, including POST; private networks are unreachable.`,
     parameters: Type.Object({
       path: Type.String({ description: 'a file or folder (index.html), or an http(s) url.' }),
+      new_tab: Type.Optional(Type.Boolean({ description: 'open in a separate tab in the same browser session.' })),
       viewport: Type.Optional(Type.String({ description: 'desktop (1280×800, default), tablet, mobile, or WIDTHxHEIGHT.' })),
       full_page: Type.Optional(Type.Boolean({ description: 'screenshot the whole page rather than the viewport.' })),
       diff: diffParameter,
@@ -304,7 +318,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       save: Type.Optional(Type.String({ description: 'also write the screenshot to this .png, or record the load and script as an animated .webp (or .mp4/.webm), for file_send.' })),
     }),
     execute: async (_id, params, signal) => {
-      const args = params as { path: string; viewport?: string; full_page?: boolean; diff?: boolean; observe?: ObservationMode; presentation?: ViewMode | ViewMode[]; script?: string; script_path?: string; seconds?: number; save?: string };
+      const args = params as { path: string; new_tab?: boolean; viewport?: string; full_page?: boolean; diff?: boolean; observe?: ObservationMode; presentation?: ViewMode | ViewMode[]; script?: string; script_path?: string; seconds?: number; save?: string };
       const observe = observation(args.observe ?? 'none', args.presentation);
       if (observe.save && !scratch) return scratchRequired();
       const viewport = viewportOf(args.viewport);
@@ -317,7 +331,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       const raw = args.path.trim();
       let local: string | undefined, url: string | undefined;
       if (/^https?:\/\//i.test(raw)) {
-        try { url = checkUrl(raw).href; } catch (error) { return failed(`not opened: ${error instanceof WebRefusal ? error.message : 'invalid url'}`); }
+        try { url = checkUrl(raw, options.address?.allowPort).href; } catch (error) { return failed(`not opened: ${error instanceof WebRefusal ? error.message : 'invalid url'}`); }
       } else {
         local = raw.replace(/\\/g, '/').replace(/^\.?\/+/, '').replace(/^\.$/, '');
         try { policy.requireRead(local || '.'); await policy.path(local || '.', true, true); }
@@ -325,16 +339,22 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         if (!await siteFiles(policy)(local)) return failed(`not opened: no file ${JSON.stringify(raw)}${local && !extname(local) ? ' or index.html in it' : ''}. write the page first, or check the name with ls.`);
       }
       signal?.throwIfAborted();
-      const open = tabFor(options);
-      return await open.session.exclusive(async () => {
-        const running = toolSignal(open, signal);
+      const owner = browserFor(options);
+      return await owner.browser.exclusive(async () => {
+        const running = toolSignal(owner, signal);
         running.throwIfAborted();
-        const { session } = open;
-        const report: string[] = [], images: ImageContent[] = [];
-        try { await session.ensure(); }
+        const { browser } = owner;
+        const previous = browser.current;
+        try { await browser.ensure(); }
         catch (error) { return failed(`the browser could not start: ${error instanceof Error ? error.message : String(error)}. if chrome is missing, \`agent-browser install\` downloads one.`); }
+        running.throwIfAborted();
+        const session = (args.new_tab && previous ? undefined : browser.current) ?? await browser.newTab();
+        await browser.use(session, running);
+        const open = tabState(session);
+        const before = browser.lastTab;
+        const report: string[] = [], images: ImageContent[] = [];
         let loaded: Awaited<ReturnType<PageSession['navigate']>>;
-        open.viewer = undefined;
+        open.viewer = options.viewer;
         open.mouse = undefined;
         open.pointer = undefined;
         open.image = undefined;
@@ -344,14 +364,14 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
           loaded = { error: error.message, ms: 0 };
         }
         if (loaded.error) {
+          open.viewer = undefined;
           report.push(`the page did not load: ${loaded.error}.`, ...eventLines(session.takeEvents(), session));
           await reportPointerLock(session, report, running);
           return failed(report.join('\n'));
         }
-        open.viewer = options.viewer;
-        if (local !== undefined) noteViewed(open.root, local || 'index.html');
+        if (local !== undefined) noteViewed(owner.root, local || 'index.html');
         const title = await session.title();
-        report.push(`${title ? `${JSON.stringify(title)} — ` : ''}${session.shortUrl(session.url ?? '')} (${viewport.name} ${viewport.width}×${viewport.height}, loaded in ${loaded.ms} ms${loaded.slow ? ', still loading after 15s' : ''})`);
+        report.push(`tab ${session.id}: ${title ? `${JSON.stringify(title)} — ` : ''}${session.shortUrl(session.url ?? '')} (${viewport.name} ${viewport.width}×${viewport.height}, loaded in ${loaded.ms} ms${loaded.slow ? ', still loading after 15s' : ''})`);
         const full = Boolean(args.full_page);
         const views = new PageViews(session, full, observe.modes, running);
         let scriptOk = false;
@@ -359,13 +379,14 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         catch (error) { report.push(`script: ${error instanceof Error ? error.message : String(error)}`); }
         running.throwIfAborted();
         const capture = observe.modes.includes('default') || args.diff || Boolean(file && !file.video);
-        const shot = capture ? await look(open, full, Boolean(args.diff), report, running) : undefined;
+        const shot = capture ? await look(open, owner, full, Boolean(args.diff), report, running) : undefined;
         await present(open, views, observe, shot, full, report, images);
         report.push(...eventLines(session.takeEvents(), session));
         if (observe.outline && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
         if (file && (file.video || shot)) report.push(await saved(file, shot?.png ?? Buffer.alloc(0)));
         await reportPointerLock(session, report, running);
-        return { content: [text(report.join('\n')), ...images], details: { url: session.url, pointerLocked: session.pointerLockActive, ...(!scriptOk || capture && !shot) && { outcome: runtimeError } } };
+        await reportNewTabs(browser, before, report);
+        return { content: [text(report.join('\n')), ...images], details: { tab: session.id, url: session.url, pointerLocked: session.pointerLockActive, ...(!scriptOk || capture && !shot) && { outcome: runtimeError } } };
       });
     },
   };
@@ -387,19 +408,23 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       const args = params as { script?: string; script_path?: string; seconds?: number; screenshot?: boolean; diff?: boolean; observe?: ObservationMode; presentation?: ViewMode | ViewMode[]; save?: string };
       const observe = observation(args.observe ?? (args.screenshot ? 'inline' : 'none'), args.presentation);
       if (observe.save && !scratch) return scratchRequired();
-      const open = tabs.get(pageKey(options));
-      if (!open?.session.open) return failed('no page is open: call page_view first.');
-      keep(open);
+      const owner = browsers.get(pageKey(options));
+      if (!owner) return failed('no page is open: call page_view first.');
+      keep(owner);
       const file = args.save ? await destination(args.save) : undefined;
       if (typeof file === 'string') return failed(file);
       let script: string | undefined;
       try { script = await scriptSource(args.script, args.script_path); }
       catch (error) { return failed(`script could not be read: ${error instanceof Error ? error.message : String(error)}`); }
-      return await open.session.exclusive(async () => {
-        const running = toolSignal(open, signal);
+      return await owner.browser.exclusive(async () => {
+        const running = toolSignal(owner, signal);
         running.throwIfAborted();
-        const { session } = open;
-        if (!session.open) return failed('no page is open: call page_view first.');
+        const { browser } = owner;
+        const session = browser.current;
+        if (!session) return failed('no page is open in the current tab. select one with page_tabs or open a page with page_view.');
+        await browser.use(session, running);
+        const open = tabState(session);
+        const before = browser.lastTab;
         const report: string[] = [], images: ImageContent[] = [];
         const views = new PageViews(session, false, observe.modes, running, open.mouse);
         let scriptOk: boolean;
@@ -411,7 +436,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         }
         running.throwIfAborted();
         const capture = observe.modes.includes('default') || args.diff || Boolean(file && !file.video);
-        const shot = capture ? await look(open, false, Boolean(args.diff), report, running) : undefined;
+        const shot = capture ? await look(open, owner, false, Boolean(args.diff), report, running) : undefined;
         const viewport = await present(open, views, observe, shot, false, report, images);
         report.push(...eventLines(session.takeEvents(), session));
         if (observe.outline && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
@@ -422,23 +447,56 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
           if (frame && !running.aborted) options.onFrame(frame);
         }
         await reportPointerLock(session, report, running);
-        return { content: [text(report.join('\n') || 'page is open.'), ...images], details: { url: session.url, pointerLocked: session.pointerLockActive, ...(!scriptOk || capture && !shot) && { outcome: runtimeError } } };
+        await reportNewTabs(browser, before, report);
+        return { content: [text(report.join('\n') || 'page is open.'), ...images], details: { tab: session.id, url: session.url, pointerLocked: session.pointerLockActive, ...(!scriptOk || capture && !shot) && { outcome: runtimeError } } };
       });
     },
   };
-  return [view, act_];
+  const tabs: AgentTool = {
+    name: 'page_tabs', label: 'Manage browser tabs',
+    description: "list open tabs (including popups), select one for page_view and page_act, or close one. tabs share the conversation's browser session.",
+    parameters: Type.Object({
+      action: StringEnum(['list', 'select', 'close'] as const),
+      tab: Type.Optional(Type.String({ description: 'tab id from the list. close defaults to the current tab.' })),
+    }),
+    execute: async (_id, params, signal) => {
+      const { action, tab } = params as { action: 'list' | 'select' | 'close'; tab?: string };
+      const owner = browsers.get(pageKey(options));
+      if (!owner) return action === 'list' ? { content: [text('no tabs are open.')], details: { tabs: [] } } : failed('no tabs are open: call page_view first.');
+      keep(owner);
+      return await owner.browser.exclusive(async () => {
+        const running = toolSignal(owner, signal);
+        running.throwIfAborted();
+        const { browser } = owner;
+        if (action !== 'list') {
+          if (action === 'select' && !tab) return failed('select needs a tab id from page_tabs.');
+          const page = tab === undefined ? browser.current : browser.getTab(tab);
+          if (!page) return failed(tab === undefined ? 'no tab is open.' : `tab ${JSON.stringify(tab)} is no longer open. use page_tabs to list tabs.`);
+          if (action === 'close') await browser.closeTab(page);
+          else await browser.use(page, running);
+        }
+        const tabs = await browser.list();
+        const report = tabs.map(tab => `tab ${tab.id}${tab.active ? ' (current)' : ''}: ${tab.title ? `${JSON.stringify(clip(tab.title, 120))} — ` : ''}${tab.url || 'loading'}`);
+        return { content: [text(report.join('\n') || 'no tabs are open.')], details: { tabs } };
+      });
+    },
+  };
+  return [view, act_, tabs];
 }
 
 /** Look at the current viewport after earlier tab work finishes, keeping its navigation and inputs intact. */
 export async function previewOpenPage(key: string, viewer: string, operator: boolean): Promise<Buffer | undefined> {
-  const open = tabs.get(key);
-  if (!open) return undefined;
-  return await open.session.exclusive(async () => {
-    if (open.cancel.signal.aborted || !open.session.open || !open.viewer || (open.viewer !== viewer && !operator)) return undefined;
-    keep(open);
-    const { png } = await open.session.screenshot();
+  const owner = browsers.get(key);
+  if (!owner) return undefined;
+  return await owner.browser.exclusive(async () => {
+    const session = owner.browser.current;
+    if (owner.cancel.signal.aborted || !session) return undefined;
+    const open = tabState(session);
+    if (!open.viewer || (open.viewer !== viewer && !operator)) return undefined;
+    keep(owner);
+    const { png } = await session.screenshot();
     const frame = await renderPageFrame({ png, pointer: open.pointer });
-    return open.cancel.signal.aborted ? undefined : frame;
+    return owner.cancel.signal.aborted ? undefined : frame;
   });
 }
 
@@ -448,13 +506,14 @@ export async function previewOpenPage(key: string, viewer: string, operator: boo
  */
 export async function previewPage(options: Omit<PageToolOptions, 'vision' | 'changed'>, page: string): Promise<{ png: Buffer; title: string; problems: string[] }> {
   const name = `teapilot-preview-${createHash('sha256').update(options.scratch ?? options.policy.root).digest('hex').slice(0, 12)}`;
-  const session = new PageSession({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc });
+  const browser = new PageBrowser({ bin: options.bin, stateDir: options.stateDir, name, files: siteFiles(options.policy), policy: options.address, run: options.run, webrtc: options.webrtc });
   try {
-    await session.ensure();
+    await browser.ensure();
+    const session = browser.current!;
     const loaded = await session.navigate(`${session.host.origin}/${page.split('/').map(encodeURIComponent).join('/')}`, viewportOf('desktop')!);
     if (loaded.error) throw new Error(`page failed to load: ${loaded.error}`);
     const events = session.takeEvents();
     const count = (n: number, what: string) => n ? [`${n} ${what}${n === 1 ? '' : 's'}`] : [];
     return { png: (await session.screenshot()).png, title: await session.title(), problems: [...count(events.errors.length, 'js error'), ...count(events.failed.length, 'failed request')] };
-  } finally { await session.stop(); }
+  } finally { await browser.stop(); }
 }
