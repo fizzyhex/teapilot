@@ -82,7 +82,7 @@ describe('workflow state', () => {
     const task = flow.openTask('level data', 'junior-alfa');
     expect(task).toMatchObject({ id: 't1', state: 'open' });
     flow.move('t1', 'running');
-    expect(() => flow.move('t1', 'verified')).toThrow(/running; it can become awaiting_verification, blocked, cancelled/);
+    expect(() => flow.move('t1', 'verified')).toThrow(/running; it can become partial, awaiting_verification, blocked, cancelled/);
     flow.move('t1', 'awaiting_verification');
     const tool = taskwriteTool(flow);
     const result = await tool.execute('x', { task: 't1', state: 'verified', note: 'checked the level file' });

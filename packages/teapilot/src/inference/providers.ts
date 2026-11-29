@@ -122,7 +122,8 @@ function errorMessage(model: Model<'openai-completions'>, message: string): Assi
 // Observe protocol/billing metadata while pi parses the stream. Tool JSON is checked transiently,
 // never logged: pi's forgiving partial-JSON parser must not turn a malformed call into a mutation.
 interface Observed { cost?: number; model?: string; completeUsage?: boolean; sent?: number; firstChoice?: number; lastChoice?: number;
-  responseId?: string; finishReason?: string; eosReason?: string; toolData?: boolean; malformedTools?: boolean; toolArguments?: Map<number, string> }
+  status?: number; responseId?: string; finishReason?: string; eosReason?: string; toolData?: boolean; malformedTools?: boolean; toolArguments?: Map<number, string>;
+  done?: boolean; streamError?: boolean; grammarError?: boolean; errorCode?: number }
 
 /** Decode speed, and the wait for the first token (mostly prompt reading), from when stream chunks arrived. */
 export function streamSpeed(observed: Observed, outputTokens: number | undefined): { firstTokenMs?: number; outputTokensPerSecond?: number } {
@@ -138,6 +139,7 @@ function observeBilling(response: Response, observed: Observed): Response {
   if (!response.body || !response.ok) return response;
   const decoder = new TextDecoder();
   let pending = '';
+  let errorEvent = false;
   const stream = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       pending += decoder.decode(chunk, { stream: true });
@@ -145,9 +147,24 @@ function observeBilling(response: Response, observed: Observed): Response {
       pending = lines.pop() ?? '';
       if (pending.length > 2_000_000) throw new Error('Provider stream line exceeded limit');
       for (const line of lines) {
+        const trimmed = line.trimEnd();
+        if (!trimmed) errorEvent = false;
+        if (trimmed.startsWith('event:')) errorEvent = trimmed.slice(6).trimStart() === 'error';
         if (!line.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trimStart();
+        if (data === '[DONE]') { observed.done = true; continue; }
+        if (errorEvent) observed.streamError = true;
         try {
-          const value = JSON.parse(line.slice(5)) as { id?: unknown; model?: unknown; choices?: unknown; usage?: { cost?: unknown; prompt_tokens?: unknown; completion_tokens?: unknown } };
+          const value = JSON.parse(data) as { id?: unknown; model?: unknown; choices?: unknown; usage?: { cost?: unknown; prompt_tokens?: unknown; completion_tokens?: unknown };
+            error?: string | { message?: unknown; code?: unknown }; type?: unknown; message?: unknown; code?: unknown };
+          if (value.error || errorEvent || value.type === 'server_error' || value.type === 'error') {
+            observed.streamError = true;
+            const message = typeof value.error === 'string' ? value.error : value.error?.message ?? value.message;
+            // The decoder can quote a generated token. Keep only the known failure signature.
+            if (typeof message === 'string' && message.includes('Unexpected empty grammar stack after accepting piece:')) observed.grammarError = true;
+            const code = typeof value.error === 'object' ? value.error?.code ?? value.code : value.code;
+            if (typeof code === 'number' && Number.isInteger(code) && code >= 100 && code <= 599) observed.errorCode = code;
+          }
           if (typeof value.model === 'string') observed.model = value.model;
           if (typeof value.id === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value.id)) observed.responseId = value.id;
           if (Array.isArray(value.choices)) for (const choice of value.choices) {
@@ -169,7 +186,7 @@ function observeBilling(response: Response, observed: Observed): Response {
           if (Array.isArray(value.choices) && value.choices.length) { observed.lastChoice = performance.now(); observed.firstChoice ??= observed.lastChoice; }
           if (typeof value.usage?.cost === 'number' && Number.isFinite(value.usage.cost) && value.usage.cost >= 0) observed.cost = value.usage.cost;
           if (value.usage) observed.completeUsage = [value.usage.prompt_tokens, value.usage.completion_tokens].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
-        } catch { /* pi owns protocol parsing; [DONE] is not JSON. */ }
+        } catch { /* pi owns protocol parsing. */ }
       }
       controller.enqueue(chunk);
     },
@@ -278,6 +295,7 @@ export function guardedStream(
             sent = true;
             observed.sent = performance.now();
             const response = await fetch(input, { ...init, redirect: 'error', signal });
+            observed.status = response.status;
             if (response.status === 400 || response.status === 404 || response.status === 422) state.stop = 'unsupported';
             if (!response.ok) {
               state.providerDetail = await providerFailureDetail(response);
@@ -299,7 +317,20 @@ export function guardedStream(
         observed.toolArguments?.clear();
         state.termination = { responseId: observed.responseId, finishReason: observed.finishReason, eosReason: observed.eosReason,
           toolData: Boolean(observed.toolData), malformedTools: observed.malformedTools, parsedCalls: completed.content.filter(part => part.type === 'toolCall').length, outputLimit: maxTokens };
-        await telemetry.event('provider_termination', { tier, model: spec.id, ...state.termination, outputTokens: completed.usage.output });
+        const failed = completed.stopReason === 'error' || completed.stopReason === 'aborted' || observed.streamError;
+        await telemetry.event('provider_termination', {
+          tier, provider: spec.provider, model: spec.id, turn: state.turns,
+          ...state.termination, outputTokens: completed.usage.output,
+          ...(failed && {
+            stopReason: completed.stopReason, httpStatus: observed.status, streamDone: Boolean(observed.done),
+            streamError: Boolean(observed.streamError), errorCode: observed.errorCode,
+            failure: observed.grammarError ? 'empty_grammar_stack' : observed.streamError ? 'error_frame'
+              : stalled.signal.aborted ? 'stall_timeout' : options?.signal?.aborted ? 'aborted'
+              : completed.errorMessage === 'Stream ended without finish_reason' ? 'missing_finish_reason' : undefined,
+            elapsedMs: observed.sent === undefined ? undefined : Math.round(performance.now() - observed.sent),
+            ...streamSpeed(observed, undefined),
+          }),
+        });
         // A truncated call (even one pi partially parsed) is not safe to execute. Recover through the host.
         if (observed.malformedTools || observed.eosReason === 'loop_detected' || observed.eosReason === 'max_new_tokens' && (observed.toolData || observed.finishReason === 'tool_calls')
           || completed.stopReason === 'length' && completed.content.some(part => part.type === 'toolCall'))

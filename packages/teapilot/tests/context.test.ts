@@ -92,6 +92,29 @@ it('records server load failures but never echoes other provider error bodies', 
   }
 });
 
+it.each([
+  ['grammar error', { error: { code: 500, message: 'Unexpected empty grammar stack after accepting piece: PRIVATE_GENERATED_TOKEN (1734)' } }, 'empty_grammar_stack'],
+  ['other error', { error: { code: 500, message: 'Could not process PRIVATE_PROMPT_TEXT' } }, 'error_frame'],
+] as const)('records safe diagnostics when a provider streams a %s', async (_name, frame, failure) => {
+  const f = await setup((_body, _req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.write(`data: ${JSON.stringify({
+      id: 'failed-generation', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'PRIVATE_PARTIAL_REASONING' }, finish_reason: null }],
+    })}\n\n`);
+    res.end(`data: ${JSON.stringify(frame)}\n\n`);
+  });
+  const result = await runAttempt({ ...f, tier: 'normal', workload: 'ask', web: false, prompt: 'PRIVATE_PROMPT_TEXT', approve: async () => true });
+  expect(result).toMatchObject({ success: false, stopped: 'provider_error' });
+  const recorded = await events(f.config);
+  expect(recorded.find(e => e.type === 'provider_termination')).toMatchObject({
+    requestId: 'context-test', provider: 'ollama', turn: 1, responseId: 'failed-generation', stopReason: 'error',
+    httpStatus: 200, errorCode: 500, streamDone: false, streamError: true, failure,
+    elapsedMs: expect.any(Number), firstTokenMs: expect.any(Number),
+  });
+  expect(JSON.stringify(recorded)).not.toContain('PRIVATE_');
+  expect(result.ending?.error).toBe('Inference stopped (provider_error)');
+});
+
 it('lets a steadily streaming reply outlast the request timeout, but stops a stalled one', async () => {
   const common = { id: 'slow', object: 'chat.completion.chunk', created: 1, model: 'mock-model' };
   const f = await setup(async (body, _req, res) => {

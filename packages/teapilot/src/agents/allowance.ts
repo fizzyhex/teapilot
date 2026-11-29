@@ -3,9 +3,8 @@ import type { Approve } from '../execution/policy.js';
 import type { Config } from '../config.js';
 
 /** maxContinuationBatches: 0 turns renewals off; any other value lets the user renew the instructor's window as often as request calls allow. */
-export interface ToolBudgetLimits { instructorCalls?: number; juniorCalls?: number; juniorPool?: number; maxContinuationBatches?: number }
-/** Fewer calls than this cannot work and still report, so a junior is not started with them. */
-export const juniorMinCalls = 8;
+export interface ToolBudgetLimits { instructorCalls?: number; juniorCalls?: number; juniorBatchCalls?: number; juniorPool?: number; maxContinuationBatches?: number }
+const defaultJuniorBatchCalls = 40;
 export interface QueuedToolCall { id: string; name: string; junior?: string }
 /** `background`: a junior still working after its delegate_task call returned keeps its calls past the batch. */
 interface Reservation { pendingCall: boolean; junior?: string; juniorCalls: number; background?: boolean }
@@ -15,7 +14,8 @@ export function resolveToolBudget(config: Config, scope: { readOnly?: boolean; c
   const excluded = Boolean(scope.readOnly || scope.casual || scope.side || scope.junior);
   return {
     instructorCalls: excluded ? limits.maxToolCalls : Math.min(limits.maxToolCalls, limits.instructorToolCalls ?? 50),
-    juniorCalls: limits.juniorToolCalls ?? 20,
+    juniorCalls: limits.juniorToolCalls,
+    juniorBatchCalls: Math.min(defaultJuniorBatchCalls, limits.maxToolCalls),
     // Juniors draw from a pool of their own, so an instructor's work never starves the next junior.
     juniorPool: Math.min(limits.juniorPoolCalls ?? limits.maxToolCalls, scope.readOnly ? limits.planningToolCalls ?? planningCallLimit : Infinity),
     // Users are trusted: renewals are still asked for (and may be auto-approved), but never capped.
@@ -39,7 +39,8 @@ export class RequestAllowance {
   private finishingReserve = 0;
   readonly deadline: number;
   readonly instructorBatchCalls: number;
-  readonly juniorMaxCalls: number;
+  private readonly juniorMaxCalls: number;
+  private readonly juniorBatchCalls: number;
   readonly juniorPool: number;
   readonly maxContinuationBatches: number;
   explorationCompactions = new Map<string, number>();
@@ -47,7 +48,8 @@ export class RequestAllowance {
     this.deadline = Date.now() + limits.timeoutMs;
     const saved = task?.toolBudget();
     this.instructorBatchCalls = saved?.instructorBatchCalls ?? (task && !saved ? limits.calls : budget.instructorCalls ?? limits.calls);
-    this.juniorMaxCalls = saved?.juniorMaxCalls ?? budget.juniorCalls ?? 20;
+    this.juniorMaxCalls = saved?.juniorMaxCalls ?? budget.juniorCalls ?? Infinity;
+    this.juniorBatchCalls = budget.juniorBatchCalls ?? defaultJuniorBatchCalls;
     this.juniorPool = budget.juniorPool ?? limits.calls;
     this.maxContinuationBatches = saved?.maxContinuationBatches ?? budget.maxContinuationBatches ?? 0;
     this.granted = saved?.instructorGranted ?? (task && !saved ? limits.calls : Math.min(limits.calls, this.instructorBatchCalls));
@@ -62,7 +64,7 @@ export class RequestAllowance {
   /** The pool an actor's calls come from: the junior pool for juniors, the request's for the instructor. */
   poolRemaining(actor?: string): number { return actor ? this.juniorRemaining() : this.remaining().calls; }
   callsRemainingFor(actor?: string): number {
-    if (actor) return Math.max(0, Math.min(this.juniorMaxCalls - this.usedBy(actor), this.juniorRemaining()));
+    if (actor) return Math.min(this.juniorCallsBeforeCap(actor), this.juniorRemaining());
     const remaining = this.remaining().calls;
     const saved = this.task?.toolBudget();
     if (this.task && !saved) return remaining;
@@ -82,25 +84,37 @@ export class RequestAllowance {
     for (let index = 0; index < delegates.length; index++) {
       const call = delegates[index]!;
       const countLeft = delegates.length - index;
-      const fairShare = pool >= juniorMinCalls ? Math.max(juniorMinCalls, Math.floor(pool / countLeft)) : 0;
-      const reservedForName = call.junior ? [...this.reservations.values()].filter(item => item.junior === call.junior).reduce((sum, item) => sum + item.juniorCalls, 0) : 0;
-      const maximum = Math.max(0, this.juniorMaxCalls - (call.junior ? this.usedBy(call.junior) : 0) - reservedForName);
-      const allocation = Math.min(fairShare, maximum);
-      if (allocation < juniorMinCalls) break; // This ID and the suffix are refused deterministically.
+      if (pool <= 0) break;
+      const fairShare = Math.max(1, Math.floor(pool / countLeft));
+      const allocation = this.juniorAllocation(fairShare, call.junior);
       this.reservations.get(call.id)!.juniorCalls = allocation;
       pool -= allocation;
     }
   }
   reservedJuniorCalls(id: string): number { return this.reservations.get(id)?.juniorCalls ?? 0; }
-  hasReservation(id: string): boolean { return this.reservations.has(id); }
+  reserveJunior(id: string, junior?: string): number {
+    if (this.reservations.has(id)) return this.reservedJuniorCalls(id);
+    const juniorCalls = this.juniorCapacity(junior);
+    if (juniorCalls) this.reservations.set(id, { pendingCall: false, junior, juniorCalls });
+    return juniorCalls;
+  }
+  juniorCapacity(junior?: string): number {
+    return this.juniorAllocation(this.juniorRemaining() - this.juniorCallsHeld(), junior);
+  }
+  juniorCallsBeforeCap(junior?: string): number {
+    return Math.max(0, this.juniorMaxCalls - (junior ? this.usedBy(junior) : 0));
+  }
+  private juniorAllocation(pool: number, junior?: string, except?: string): number {
+    const held = junior ? [...this.reservations.entries()].reduce((sum, [id, item]) =>
+      sum + (id !== except && item.junior === junior ? item.juniorCalls : 0), 0) : 0;
+    return Math.max(0, Math.min(pool, this.juniorBatchCalls, this.juniorCallsBeforeCap(junior) - held));
+  }
   bindReservation(id: string, junior: string): boolean {
     const held = this.reservations.get(id);
     if (!held || held.junior && held.junior !== junior) return false;
-    const otherHeld = [...this.reservations.entries()].filter(([key, value]) => key !== id && value.junior === junior).reduce((sum, [, value]) => sum + value.juniorCalls, 0);
+    held.juniorCalls = this.juniorAllocation(held.juniorCalls, junior, id);
     held.junior = junior;
-    const available = Math.max(0, this.juniorMaxCalls - this.usedBy(junior) - otherHeld);
-    held.juniorCalls = Math.min(held.juniorCalls, available);
-    return held.juniorCalls >= juniorMinCalls;
+    return held.juniorCalls > 0;
   }
   canAdmitTool(callId: string, actor?: string, reservationId?: string): boolean {
     if (!this.poolRemaining(actor) || !this.remaining().ms) return false;
@@ -133,7 +147,7 @@ export class RequestAllowance {
   /** What a new junior could get now; none when the instructor has no call left to delegate with. */
   availableDelegationCapacity(): number {
     if (this.remaining().calls <= this.reservedCalls()) return 0;
-    return Math.max(0, Math.min(this.juniorMaxCalls, this.juniorRemaining() - this.juniorCallsHeld()));
+    return this.juniorCapacity();
   }
   /** Reclaim unused capacity after a response batch so skipped calls cannot strand the request. */
   finishQueuedBatch(): void { this.releaseReservations(); }

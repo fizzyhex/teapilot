@@ -754,7 +754,7 @@ it('shares a request-wide ceiling with juniors and retains child evidence withou
   f.task.startRequest('aggregate', { calls: 8, modelCalls: 10, timeoutMs: 10_000 });
   const result = await run(f);
   expect(result.success, JSON.stringify(result)).toBe(true);
-  expect(f.task.snapshot().request).toMatchObject({ calls: 3, modelCalls: 4, delegations: 1 });
+  expect(f.task.snapshot().request).toMatchObject({ calls: 2, modelCalls: 4, delegations: 1 });
   expect(JSON.stringify(childBodies[0])).not.toContain('original objective');
   expect(f.task.snapshot().juniors[0]?.turn).toBe(1);
   const restored = TaskStore.open(f.config.stateDir, 'explicit-scope', 'objective', f.scratch);

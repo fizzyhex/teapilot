@@ -171,6 +171,8 @@ describe('status card tasks', () => {
     card.push({ type: 'task', id: 't2', label: 'controls', junior: 'junior-bravo', state: 'blocked' });
     expect(card.render()).toContain('-# ♟️ t1 level data · junior-alfa · running');
     expect(card.render()).toContain('-# ⛔ t2 controls · junior-bravo · blocked');
+    card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'partial' });
+    expect(card.render()).toContain('-# ↪️ t1 level data · junior-alfa · partial');
     card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'awaiting_verification' });
     expect(card.render()).toContain('-# 🔎 t1 level data · junior-alfa · awaiting verification');
     card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'verified' });

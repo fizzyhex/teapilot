@@ -3,8 +3,8 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { completion, events, fixture, mockServer } from './helpers.js';
 import { runAttempt } from '../src/agents/run.js';
-import { delegateTool, juniorAllowance, juniorName, juniorPrompt } from '../src/agents/delegate.js';
-import { RequestAllowance } from '../src/agents/allowance.js';
+import { delegateTool, juniorName, juniorPrompt } from '../src/agents/delegate.js';
+import { RequestAllowance, resolveToolBudget } from '../src/agents/allowance.js';
 import { Workflow } from '../src/agents/checkpoint.js';
 import { TaskStore } from '../src/workspace/task.js';
 import { Scratch } from '../src/workspace/scratch.js';
@@ -13,13 +13,6 @@ import { Telemetry } from '../src/telemetry/outcome.js';
 import { describeTool } from '../src/presentation.js';
 
 const cleanups: Array<() => Promise<unknown>> = [];
-it('caps each junior at twenty calls from the junior pool', () => {
-  expect(juniorAllowance(38, 40)).toBe(20);
-  expect(juniorAllowance(38, 12)).toBe(12);
-  expect(juniorAllowance(6, 40)).toBe(6);
-  expect(juniorAllowance(0, 40)).toBe(0);
-  expect(juniorAllowance(38, 0)).toBe(0);
-});
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function setup(handler: Parameters<typeof mockServer>[0]) {
   const f = await fixture(); cleanups.push(f.cleanup);
@@ -241,8 +234,8 @@ it('tells a junior to report before the tool limit stops it', async () => {
     if (junior(body)) {
       juniorCalls++;
       // It keeps working until the host says its calls are nearly spent.
-      return completion(res, JSON.stringify(body.messages).includes('handoff notes in your report')
-        ? { tool: { name: 'report', arguments: { status: 'stuck', summary: 'Parsed half the table; rows are in notes.txt.' } } }
+      return completion(res, JSON.stringify(body.messages).includes('3 work calls left in this delegation')
+        ? { tool: { name: 'report', arguments: { status: 'partial', summary: 'Parsed half the table; rows are in notes.txt.', next: 'parse the remaining rows' } } }
         : { tool: { name: 'write', arguments: { path: 'notes.txt', content: `row ${juniorCalls}` } } });
     }
     completion(res, ++instructorCalls === 1 ? { tool: { name: 'delegate_task', arguments: { label: 'Parse source table', prompt: 'Parse the table.', agent_type: 'write', artifacts: [] } } } : { text: 'Noted.' });
@@ -250,20 +243,20 @@ it('tells a junior to report before the tool limit stops it', async () => {
   f.config.policy.limits.maxToolCalls = 10;
   await run(f, { scratch: f.scratch });
   const delegated = (await events(f.config)).find(event => event.type === 'delegate');
-  expect(delegated).toMatchObject({ status: 'stuck' });
+  expect(delegated).toMatchObject({ status: 'partial', used: 7 });
   expect(delegated?.stopped).toBeUndefined();
   expect(delegated?.allocation).toBe(10);
   expect(juniorCalls).toBe(8);
 });
 
-it('reserves the last call across a tool batch and delivers an oversized report on the first try', async () => {
+it('preserves the last work call across a tool batch and delivers an oversized report on the first try', async () => {
   const summary = `Findings start.\n${'supporting detail\n'.repeat(120)}FULL-REPORT-ONLY\n${'more detail\n'.repeat(300)}Checks complete.`;
   const responses: any[] = [];
   const juniors: any[] = [];
   const f = await setup((body, _req, res) => {
     if (junior(body)) {
       juniors.push(body);
-      return completion(res, juniors.length === 1 ? { tools: Array.from({ length: 10 }, (_, index) => ({
+      return completion(res, juniors.length === 1 ? { tools: Array.from({ length: 11 }, (_, index) => ({
         name: 'write', arguments: { path: `row-${index}.txt`, content: 'row' },
       })) } : { tool: { name: 'report', arguments: { status: 'done', summary } } });
     }
@@ -274,7 +267,8 @@ it('reserves the last call across a tool batch and delivers an oversized report 
   expect((await run(f, { scratch: f.scratch })).success).toBe(true);
   expect(juniors).toHaveLength(2);
   expect(names(juniors[1])).toEqual(['report']);
-  expect(await readdir(f.cwd)).not.toContain('row-9.txt');
+  expect(await readdir(f.cwd)).toContain('row-9.txt');
+  expect(await readdir(f.cwd)).not.toContain('row-10.txt');
   const delivered = JSON.stringify(responses[1].messages);
   expect(delivered).toContain('Findings start.');
   expect(delivered).toContain('Checks complete.');
@@ -307,9 +301,42 @@ it('hands back recorded results when a background junior loses its provider befo
   expect((await events(f.config)).find(event => event.type === 'delegate')).toMatchObject({ stopped: 'provider_error', reportSource: 'host' });
 });
 
+it('delivers a partial background handoff with evidence when the wrap-up fails and the pool is empty', async () => {
+  const workflow = new Workflow('r', 3);
+  const instructor: any[] = [], juniorRequests: any[] = [];
+  const f = await setup((body, _req, res) => {
+    if (junior(body)) {
+      juniorRequests.push(body);
+      if (names(body).includes('read')) return completion(res, { tool: { name: 'read', arguments: { path: 'notes.txt' } } });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'mock wrap-up failure' } }));
+      return;
+    }
+    instructor.push(body);
+    const messages = JSON.stringify(body.messages);
+    completion(res, instructor.length === 1
+      ? { tool: { name: 'delegate_task', arguments: { label: 'Inspect notes', prompt: 'Read notes.', agent_type: 'research', artifacts: [], background: true } } }
+      : messages.includes('take over from its evidence') ? { text: 'I have the partial findings.' } : { tool: { name: 'junior_wait', arguments: {} } });
+  });
+  f.config.policy.limits.juniorPoolCalls = 1;
+  await writeFile(join(f.cwd, 'notes.txt'), 'useful finding from the last junior work call');
+  expect((await run(f, { workflow })).success).toBe(true);
+  expect(names(juniorRequests[1])).toEqual(['report']);
+  const delivered = JSON.stringify(instructor.at(-1).messages);
+  expect(delivered).toContain('Task t1: partial');
+  expect(delivered).toContain('useful finding from the last junior work call');
+  expect(delivered).not.toContain('continue junior-alfa with delegate_task');
+  const task = workflow.tasks.get('t1');
+  expect(task).toMatchObject({ state: 'partial', result: { status: 'partial', consumed: true } });
+  expect(await readFile(task!.result!.file!, 'utf8')).toContain('useful finding from the last junior work call');
+  expect((await events(f.config)).find(event => event.type === 'delegate')).toMatchObject({
+    status: 'partial', stopped: 'provider_error', reportSource: 'host', allocation: 1, used: 1,
+  });
+});
+
 it('requires the complete schema on every call and retains a junior assignment across follow-ups', async () => {
   const f = await setup((_body, _req, res) => completion(res, { text: 'unused' }));
-  const allowance = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 });
+  const allowance = new RequestAllowance({ calls: 90, modelCalls: 50, timeoutMs: 10_000, delegations: 6 });
   const children: any[] = [];
   const parent = { ...f, tier: 'normal' as const, workload: 'coder' as const, web: false, prompt: 'parent', approve: async () => true };
   const delegated = delegateTool(parent, f.scratch, f.cwd, { pause() {}, resume() {} }, async child => {
@@ -331,13 +358,13 @@ it('requires the complete schema on every call and retains a junior assignment a
   const initial = { label: 'Inspect source files', prompt: 'inspect sources', agent_type: 'research', artifacts: [] };
   await delegated.tool.execute('b', initial);
   await delegated.tool.execute('c', { junior: 'junior-alfa', label: 'Clarify source findings', prompt: 'clarify findings', agent_type: 'research', artifacts: [] });
-  expect(children.map(child => child.config.policy.limits.maxToolCalls)).toEqual([20, 16]);
+  expect(children.map(child => child.config.policy.limits.maxToolCalls)).toEqual([40, 40]);
   expect(children.every(child => !child.readOnly && child.junior.agent_type === 'research')).toBe(true);
   expect(children[0].junior).toMatchObject({ description: 'Inspect source files', assignment: 'inspect sources' });
   expect(children[1].junior).toMatchObject({ description: 'Clarify source findings', assignment: 'inspect sources' });
   expect(text(await delegated.tool.execute('d', { junior: 'junior-alfa', label: 'Change source files', prompt: 'make changes', agent_type: 'write', artifacts: [] })).toLowerCase()).toContain('category: write');
   expect(children[2].junior).toMatchObject({ agent_type: 'write', assignment: 'inspect sources' });
-  expect(children.map(child => child.config.policy.limits.maxToolCalls)).toEqual([20, 16, 12]);
+  expect(children.map(child => child.config.policy.limits.maxToolCalls)).toEqual([40, 40, 40]);
   expect(children).toHaveLength(3);
 });
 
@@ -381,17 +408,17 @@ it('inherits parent read-only safety for every agent_type and accepts legacy sav
   }
   await delegated.tool.execute('c', { junior: 'junior-reader', label: 'Clarify door mechanics', prompt: 'clarify opening', agent_type: 'research', artifacts: [] });
   expect(children.at(-1).junior).toMatchObject({ agent_type: 'research', assignment: 'door mechanics only', artifacts: ['src/door.ts'] });
-  expect(children[0].config.policy.limits.maxToolCalls).toBe(20);
+  expect(children[0].config.policy.limits.maxToolCalls).toBe(24);
 });
 
-it('allocates a uniform cumulative cap from the junior pool, capped by policy, and refuses too few to work', async () => {
+it('draws each allocation from the junior pool up to the configured batch limit', async () => {
   const f = await setup((_body, _req, res) => completion(res, { text: 'unused' }));
   const children: any[] = [];
   const parent = { ...f, tier: 'normal' as const, workload: 'coder' as const, web: false, prompt: 'parent', approve: async () => true };
-  for (const [policy, pool, expected] of [[40, 40, 20], [12, 40, 12], [40, 9, 9], [40, 7, undefined], [5, 40, undefined]] as const) {
+  for (const [policy, pool, expected] of [[80, 80, 40], [12, 40, 12], [40, 9, 9], [40, 7, 7], [5, 40, 5], [40, 0, undefined]] as const) {
     f.config.policy.limits.maxToolCalls = policy;
     // The instructor has spent its own calls: juniors draw from their pool regardless.
-    const allowance = new RequestAllowance({ calls: 1, modelCalls: 50, timeoutMs: 10_000, delegations: 1 }, undefined, { juniorPool: pool });
+    const allowance = new RequestAllowance({ calls: 1, modelCalls: 50, timeoutMs: 10_000, delegations: 1 }, undefined, { ...resolveToolBudget(f.config), juniorPool: pool });
     const delegated = delegateTool(parent, f.scratch, f.cwd, { pause() {}, resume() {} }, async child => {
       children.push(child);
       return { success: true, text: 'findings', turns: 1, toolCalls: 0 };
@@ -400,7 +427,7 @@ it('allocates a uniform cumulative cap from the junior pool, capped by policy, a
     const result = await delegated.tool.execute('a', { label: 'Complete assigned checks', prompt: 'complete the assigned task', agent_type: 'research', artifacts: [] });
     if (expected === undefined) {
       expect(children).toHaveLength(0);
-      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('too few to work and report') });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('no junior work calls available') });
       // A refusal starts no junior and spends no delegation.
       expect(allowance.consumeDelegation()).toBe(true);
     } else {
@@ -410,10 +437,10 @@ it('allocates a uniform cumulative cap from the junior pool, capped by policy, a
   }
 });
 
-it('points a spent junior at a new one, and a starved request at a checkpoint', async () => {
+it('honors an explicit cumulative cap and points an empty pool at a checkpoint', async () => {
   const f = await setup((_body, _req, res) => completion(res, { text: 'unused' }));
   const parent = { ...f, tier: 'normal' as const, workload: 'coder' as const, web: false, prompt: 'parent', approve: async () => true };
-  const allowance = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 }, undefined, { juniorPool: 40 });
+  const allowance = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 }, undefined, { juniorPool: 40, juniorCalls: 15 });
   const delegated = delegateTool(parent, f.scratch, f.cwd, { pause() {}, resume() {} }, async () => {
     for (let index = 0; index < 15; index++) allowance.consumeTool('junior-alfa');
     return { success: true, text: 'findings', turns: 1, toolCalls: 15 };
@@ -422,10 +449,9 @@ it('points a spent junior at a new one, and a starved request at a checkpoint', 
   const first = await delegated.tool.execute('a', args);
   const name = (first.details as { junior: string }).junior;
   const again = await delegated.tool.execute('b', { ...args, junior: name });
-  expect(again.content[0]).toMatchObject({ text: expect.stringContaining(`${name} has 5 tool calls left`) });
-  expect(again.content[0]).toMatchObject({ text: expect.stringContaining('start a new junior') });
+  expect(again.content[0]).toMatchObject({ text: expect.stringContaining(`${name} reached the configured junior call cap`) });
 
-  const starved = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 }, undefined, { juniorPool: 4 });
+  const starved = new RequestAllowance({ calls: 40, modelCalls: 50, timeoutMs: 10_000, delegations: 6 }, undefined, { juniorPool: 0 });
   const workflow = { canCheckpoint: true, juniors: new Map(), taskOf: () => undefined } as any;
   const handoff = delegateTool({ ...parent, workflow }, f.scratch, f.cwd, { pause() {}, resume() {} }, async () => { throw new Error('not started'); }, starved);
   expect((await handoff.tool.execute('c', args)).content[0]).toMatchObject({ text: expect.stringContaining('call checkpoint') });
@@ -442,8 +468,8 @@ it('returns actionable recovery with a blocked task and its report pointer', asy
     return { success: false, text: 'partial data in level.txt', reason: 'turn_limit', turns: 1, toolCalls: 15 };
   }, allowance);
   const reply = await delegated.tool.execute('a', { label: 'Encode level data', prompt: 'encode level', agent_type: 'write', artifacts: [] });
-  expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('blocked is not cancelled') });
-  expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('use a new junior for the remaining work') });
+  expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('Task t1: blocked') });
+  expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('continue junior-alfa with delegate_task') });
   expect(workflow.tasks.get('t1')).toMatchObject({ state: 'blocked', result: { file: expect.stringContaining('turn-1.md') } });
 });
 

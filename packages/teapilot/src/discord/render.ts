@@ -66,7 +66,7 @@ export function elapsed(ms: number): string {
  * previews the reasoning or answer being written in small text. `summary` shows the result and output speed, and
  * `details` is the whole log for whoever asks.
  */
-const taskIcons: Record<string, string> = { open: '♟️', running: '♟️', awaiting_verification: '🔎', blocked: '⛔' };
+const taskIcons: Record<string, string> = { open: '♟️', running: '♟️', partial: '↪️', awaiting_verification: '🔎', blocked: '⛔' };
 
 export class StatusCard {
   private readonly steps: Step[] = [];

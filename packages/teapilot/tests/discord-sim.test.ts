@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,7 @@ import { PlayStore } from '../src/discord/play/store.js';
 import { SkippableClock } from '../scripts/discord-sim/clock.js';
 import { checkFiles, checkMessage, checkModal, DiscordRejected } from '../scripts/discord-sim/validate.js';
 import { channelId, people, SimError, World } from '../scripts/discord-sim/world.js';
-import { completion, fixture, jev, mockServer } from './helpers.js';
+import { completion, events, fixture, jev, mockServer } from './helpers.js';
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -502,6 +502,71 @@ function discord(args: string[], env: NodeJS.ProcessEnv = {}) {
     child.on('close', code => done({ code, stdout, stderr }));
   });
 }
+
+it.each([false, true])('resumes a junior’s partial command reference in Discord without asking the user (durable task state: %s)', async durable => {
+  const f = await fixture(); cleanups.push(f.cleanup);
+  f.config.taskState = { enabled: durable };
+  f.config.policy.limits.juniorPoolCalls = 3;
+  const name = 'minecraft-commands.md';
+  const reference = '# Minecraft 1.12.2 commands\n\n/tp <x> <y> <z>\n/fill <from> <to> <block>\n';
+  const research = { label: 'Research command reference', prompt: 'Write the Minecraft command reference.', agent_type: 'research', artifacts: [] };
+  let instructorTurns = 0;
+  const juniorBodies: any[] = [], instructorBodies: any[] = [];
+  const server = await mockServer((body, request, response) => {
+    if (request.url === '/jev') return jev(response, 'ask.normal');
+    if (request.url?.endsWith('/models')) { response.end('{}'); return; }
+    const names = (body.tools ?? []).map((tool: any) => tool.function.name);
+    if (names.includes('report')) {
+      juniorBodies.push(body);
+      const juniorSteps = [
+        { tool: { name: 'ls', arguments: { path: '.' } } },
+        { tool: { name: 'report', arguments: { status: 'stuck', summary: 'Confirmed /tp syntax.', blocker: { reason: 'work calls spent', next: 'write the reference and verify it' } } } },
+        { tool: { name: 'report', arguments: { status: 'done', summary: 'I coordinated the command reference assignment.' } } },
+        { tool: { name: 'write', arguments: { path: name, content: reference } } },
+        { tool: { name: 'report', arguments: { status: 'done', summary: 'Wrote the Minecraft command reference.' } } },
+      ];
+      return completion(response, juniorSteps[juniorBodies.length - 1] ?? { text: 'Unexpected junior turn.' });
+    }
+    const steps = [
+      { tools: [
+        { name: 'delegate_task', arguments: research },
+        { name: 'delegate_task', arguments: { ...research, label: 'Review scope', prompt: 'Review the scope of the reference.' } },
+      ] },
+      { tool: { name: 'delegate_task', arguments: { ...research, junior: 'junior-alfa', prompt: 'Continue from the partial findings and write the reference.' } } },
+      { tool: { name: 'read', arguments: { path: name } } },
+      { tool: { name: 'taskwrite', arguments: { task: 't1', state: 'verified' } } },
+      { text: 'Wrote and verified the Minecraft command reference.' },
+    ];
+    instructorBodies.push(body);
+    completion(response, steps[instructorTurns++] ?? { text: 'Unexpected instructor turn.' });
+  });
+  cleanups.push(server.close);
+  f.config.router.endpoint = `${server.url}/jev`;
+  for (const model of [f.config.models.fast, f.config.models.capable]) model.baseUrl = `${server.url}/v1`;
+  const world = new World();
+  const controller = new AbortController();
+  const settings = { token: 'simulated-discord-token', allowedUserIds: [people.op.id], channelIds: [channelId], root: f.cwd, startMode: 'ask' as const };
+  const done = serveDiscord({ config: f.config, settings, log: world.log, signal: controller.signal, connect: world.connect, teachat: false });
+  cleanups.push(async () => { controller.abort(); await done; });
+  await vi.waitFor(() => expect(world.connected).toBe(true));
+
+  world.say('op', 'Research Minecraft 1.12.2 commands and write a Markdown reference.');
+  await vi.waitFor(() => expect(world.screen('dm-op')).toContain('Result: completed'), { timeout: 15_000 });
+  expect(world.screen('dm-op')).toContain('Wrote and verified the Minecraft command reference.');
+  expect(JSON.stringify(instructorBodies[1].messages)).toContain('Task t1: partial');
+  expect(JSON.stringify(instructorBodies[1].messages)).toContain('continue junior-alfa with delegate_task');
+  expect(JSON.stringify(juniorBodies[3].messages)).toContain('Confirmed /tp syntax.');
+  expect(JSON.stringify(instructorBodies[3].messages)).toContain('/fill <from> <to> <block>');
+  expect(JSON.stringify(instructorBodies[4].messages)).toContain('(junior-alfa): verified');
+  const files = (await readdir(f.cwd, { recursive: true })).filter(file => file.endsWith(name));
+  expect(files).toHaveLength(1);
+  expect(await readFile(join(f.cwd, files[0]!), 'utf8')).toBe(reference);
+  expect((await events(f.config)).filter(event => event.type === 'delegate')).toMatchObject([
+    { junior: 'junior-alfa', turn: 1, status: 'partial', allocation: 1, used: 1 },
+    { junior: 'junior-bravo', turn: 1, status: 'done', allocation: 2, used: 0 },
+    { junior: 'junior-alfa', turn: 2, status: 'done', allocation: 2, used: 1 },
+  ]);
+}, 25_000);
 
 it('drives the simulator from the command line, one call at a time', async () => {
   const f = await models();

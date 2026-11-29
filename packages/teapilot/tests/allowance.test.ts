@@ -126,7 +126,7 @@ it('fairly reserves queued delegations, keeps sibling capacity unavailable, refu
   const tight = new RequestAllowance({ calls: 9, modelCalls: 20, timeoutMs: 1000, delegations: 4 }, undefined,
     { instructorCalls: 9, juniorCalls: 20, maxContinuationBatches: 0 });
   tight.reserveQueuedTools([{ id: 'first', name: 'delegate_task' }, { id: 'suffix', name: 'delegate_task' }]);
-  // Too few for two juniors to work: the first gets a workable share, the suffix is refused.
-  expect(tight.reservedJuniorCalls('first')).toBe(8);
-  expect(tight.reservedJuniorCalls('suffix')).toBe(0);
+  // Even a small share can do work and report.
+  expect(tight.reservedJuniorCalls('first')).toBe(4);
+  expect(tight.reservedJuniorCalls('suffix')).toBe(5);
 });

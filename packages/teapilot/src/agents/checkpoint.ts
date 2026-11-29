@@ -17,12 +17,13 @@ import { blockerParameters, blockerSchema, type Blocker } from '../workspace/blo
  * record. Each generation is one JSON file, so the facts and the handoff it carries are always written together.
  */
 
-export const taskStates = ['open', 'running', 'awaiting_verification', 'verified', 'blocked', 'cancelled'] as const;
+export const taskStates = ['open', 'running', 'partial', 'awaiting_verification', 'verified', 'blocked', 'cancelled'] as const;
 export type TaskState = typeof taskStates[number];
 /** The host enforces these; `taskwrite` can only reach verified, blocked and cancelled. */
 const transitions: Record<TaskState, readonly TaskState[]> = {
   open: ['running', 'blocked', 'cancelled'],
-  running: ['awaiting_verification', 'blocked', 'cancelled'],
+  running: ['partial', 'awaiting_verification', 'blocked', 'cancelled'],
+  partial: ['running', 'verified', 'blocked', 'cancelled'],
   awaiting_verification: ['verified', 'blocked', 'cancelled', 'running'],
   // A junior can report itself stuck on work that its orchestrator then checks and finds complete.
   blocked: ['running', 'verified', 'cancelled'],
@@ -33,7 +34,7 @@ export const terminalState = (state: TaskState) => !transitions[state].length;
 export interface WorkTask {
   id: string; label: string; junior?: string; state: TaskState; note?: string; blocker?: Blocker;
   /** The junior's last result: `consumed` once an orchestrator has been shown it. */
-  result?: { status: 'done' | 'needs_input' | 'stuck' | 'interrupted'; file?: string; consumed: boolean };
+  result?: { status: 'done' | 'partial' | 'needs_input' | 'stuck' | 'interrupted'; file?: string; consumed: boolean };
 }
 export interface SavedJunior { name: string; description?: string; agent_type?: JuniorType; assignment?: string; artifacts?: string[]; turns: ConversationTurn[]; scratch: string; turn: number }
 interface Operation { tool: string; call: string; error?: string }
@@ -164,7 +165,7 @@ export class Workflow {
       return task;
     }
     if (!transitions[task.state].includes(state)) throw new Error(`task ${id} is ${task.state}; it can become ${transitions[task.state].join(', ') || 'nothing (final)'}`);
-    if (task.state === 'blocked' || state === 'blocked') task.note = undefined;
+    if (task.state === 'blocked' || task.state === 'partial' || state === 'blocked') task.note = undefined;
     task.state = state;
     if (note !== undefined) task.note = note.trim().slice(0, 200) || undefined;
     task.blocker = state === 'blocked' ? parsed ?? (task.note ? { reason: task.note } : undefined) : undefined;

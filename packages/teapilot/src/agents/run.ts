@@ -117,6 +117,7 @@ export interface AttemptResult {
   handoff?: string;
   /** Bounded, redacted tool observations for a junior whose attempt ends before it can report. */
   juniorObservations?: string;
+  juniorBudgetYield?: boolean;
   changedFiles?: string[]; fileSizes?: Record<string, number>; shellRan?: boolean;
   largestToolResult?: { tool: string; chars: number };
   unresolvedChecks?: string[];
@@ -322,7 +323,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     skills.copier.write = writer ? async (path, content, signal) => { await writer.execute('skill_copy', { path, content }, signal); } : undefined;
     setup.systemPrompt += skills.prompt;
     if (input.conversational) setup.systemPrompt += '\nKeep context for follow-up turns; do not treat each message as an unrelated task.';
-    if (input.junior) setup.systemPrompt += juniorPrompt(input.junior);
+    if (input.junior) setup.systemPrompt += `${juniorPrompt(input.junior)}\nWork calls for this delegation: ${config.policy.limits.maxToolCalls}.`;
     else if (delegation) setup.systemPrompt += delegationPrompt();
     if (input.side) setup.systemPrompt += '\nSide question (/btw): the user is asking an aside about this conversation. Neither the question nor your answer will be kept in it, so answer briefly and completely. You can read, search and send files here, but not change files, run commands, start apps or change access; when asked for any of that, say what to send in the main conversation (without /btw) instead.';
     else if (input.access) setup.systemPrompt += input.access.role === 'operator'
@@ -381,6 +382,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   });
   if (input.access && model.toolCalling && !input.casual && !input.side) controlTools.push(...accessTools(input.access, input.approve, asked));
   let reported = false;
+  let juniorBudgetYield = false;
+  let juniorWrapUp = false;
   if (input.junior && model.toolCalling) controlTools.push(reportTool({ ...input.junior, onReport: report => { if (report.evidence) task?.authorizeEvidence(actor, report.evidence); reported = true; input.junior!.onReport(report); } }));
   // The instructor's clock stops while a junior works, which has an attempt's time of its own.
   let deadline = Date.now() + config.policy.limits.attemptTimeoutMs, remaining: number | undefined, pauses = 0, terminated = false;
@@ -634,7 +637,17 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     void telemetry.event('steer', { count: steers.length });
     return steerMessage;
   };
-  const juniorCallsLeft = () => Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.callsRemainingFor(input.junior!.name));
+  const juniorCallsLeft = () => Math.min(
+    config.policy.limits.maxToolCalls - evidence.toolCalls,
+    allowance.callsRemainingFor(input.junior!.name),
+    input.budgetReservation === undefined ? Infinity : allowance.reservedJuniorCalls(input.budgetReservation),
+  );
+  const assessJuniorBudget = () => {
+    if (!input.junior || reported || juniorCallsLeft() > 0) return;
+    juniorBudgetYield = true;
+    evidence.answerNow = true;
+    evidence.answerWhy = 'the junior work-call allocation is spent';
+  };
   const agent = new Agent({
     initialState: { model: piModel(model, profile), systemPrompt: setup.systemPrompt, tools: setup.tools, thinkingLevel: profile.thinking, messages: [...history, ...input.resume?.messages ?? []] },
     streamFn: (...args) => {
@@ -645,7 +658,9 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     toolExecution: 'sequential',
     // Before every request, the first included, so an attempt carrying on from another starts within the limit too.
     prepareRequest: async ({ context: given }) => {
-      if (!input.readOnly && allowance.poolRemaining(input.junior?.name) <= 0 && !windowClosed()) toolLimit = true;
+      assessJuniorBudget();
+      juniorWrapUp = juniorBudgetYield;
+      if (!input.junior && !input.readOnly && allowance.poolRemaining() <= 0 && !windowClosed()) toolLimit = true;
       const canRenew = !input.junior && !input.readOnly && !input.side && !input.casual && !evidence.answerNow && !toolLimit && !timeout && !evidence.reason && !capabilityDenied && !policy.denied;
       let budgetState = canRenew ? await gateInstructor() : allowance.denied ? 'denied' : 'ready';
       if (budgetState === 'exhausted' && windowClosed()) budgetState = 'ready';
@@ -659,10 +674,10 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       else if (toolLimit || budgetState !== 'ready') {
         const tools = input.junior ? context.tools?.filter(tool => tool.name === 'report') : [];
         const notice = toolLimit ? 'the hard request tool-call limit is reached' : budgetState === 'denied' ? 'additional instructor calls were not approved' : 'the instructor call grant is exhausted';
-        context = { ...context, tools, messages: [...context.messages, { role: 'user', content: `[notice] ${notice}; ${input.junior ? 'report partial findings and gaps now' : 'answer from existing evidence and state any gaps'}.`, timestamp: Date.now() }] };
+        context = { ...context, tools, messages: [...context.messages, { role: 'user', content: `[notice] ${notice}; ${input.junior ? 'report what is complete, what remains, and the next step now' : 'answer from existing evidence and state any gaps'}.`, timestamp: Date.now() }] };
       }
       if (evidence.answerNow && stage === 'none' && context.tools?.some(tool => !input.junior || tool.name !== 'report')) {
-        context = { ...context, tools: input.junior ? context.tools.filter(tool => tool.name === 'report') : [], messages: [...context.messages, { role: 'user', content: `[notice] ${evidence.answerWhy}; ${input.junior ? 'report partial findings and gaps now' : 'answer from existing evidence and state gaps'}.`, timestamp: Date.now() }] };
+        context = { ...context, tools: input.junior ? context.tools.filter(tool => tool.name === 'report') : [], messages: [...context.messages, { role: 'user', content: `[notice] ${evidence.answerWhy}; ${input.junior ? 'report what is complete, what remains, and the next step now' : 'answer from existing evidence and state gaps'}.`, timestamp: Date.now() }] };
       }
       live = context.messages;
       nearCompaction = settings.enabled && estimate(context) >= 0.8 * (profile.contextTokens - settings.reserveTokens);
@@ -705,7 +720,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       }
       // The last turn of a discord.play attempt answers about what is live rather than ending mid-call at the limit.
       if (playing && !evidence.answerNow && inference.turns >= config.policy.limits.maxTurns - 1) { evidence.answerNow = true; evidence.answerWhy = 'This is the last turn'; }
-      if ((input.readOnly || input.junior) && !evidence.answerNow && ((input.junior ? juniorCallsLeft() <= 1 : Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining()) <= 2) || inference.turns >= config.policy.limits.maxTurns - 1)) {
+      if ((input.readOnly || input.junior) && !evidence.answerNow && ((!input.junior && Math.min(config.policy.limits.maxToolCalls - evidence.toolCalls, allowance.poolRemaining()) <= 2) || inference.turns >= config.policy.limits.maxTurns - 1)) {
         evidence.answerNow = true;
         evidence.answerWhy = 'the exploration allowance is nearly spent';
       }
@@ -734,14 +749,12 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       sourceSaved = undefined;
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || input.signal?.aborted || approvalAbort.signal.aborted || timeout || terminated) { settled.set(toolCall.id, 'stopped'); return { block: true, terminate: true, reason: 'Attempt stopped' }; }
       if (reported) return { block: true, terminate: true, reason: 'Report already sent' };
-      // A batch can reach the last slot before the next model request gets the report-only tool list.
-      if (input.junior && toolCall.name !== 'report' && juniorCallsLeft() === 1) {
-        evidence.answerNow = true; evidence.answerWhy = 'the final tool call is reserved for your report';
-        return { block: true, reason: 'the final tool call is reserved for report' };
-      }
+      // A report is a control call, including when it is queued after the last work call.
+      if (input.junior && toolCall.name === 'report') return undefined;
+      if (input.junior && juniorBudgetYield) return { block: true, reason: 'the junior work-call allocation is spent; report your progress' };
       // Control-plane calls: they never spend the window whose end makes them necessary.
       if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait') return undefined;
-      if (evidence.answerNow && (!input.junior || toolCall.name !== 'report')) return { block: true, reason: 'exploration finished; synthesize from existing evidence' };
+      if (evidence.answerNow) return { block: true, reason: 'exploration finished; synthesize from existing evidence' };
       if (evidence.searchExhausted && toolCall.name === 'web_search') return { block: true, reason: 'Search refused: search is unavailable or repeated searches found no new evidence. Continue without it, clearly stating any gaps.' };
       if (evidence.readsExhausted && toolCall.name === 'web_read') return { block: true, reason: 'Reading refused: the page budget is spent or reads kept returning the same page. Continue without it, clearly stating any gaps.' };
       if (input.readOnly && (evidence.toolCalls >= config.policy.limits.maxToolCalls || allowance.poolRemaining(input.junior?.name) <= 0)) {
@@ -779,13 +792,14 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         toolLimit = true; return { block: true, terminate: true, reason: 'request-wide tool allowance reached' }; }
       allowance.commitToolAdmission(toolCall.id, input.junior?.name, input.budgetReservation);
       evidence.toolCalls++;
+      assessJuniorBudget();
       flow?.begin(toolCall.id, toolCall.name, toolCall.arguments);
       return undefined;
     },
     afterToolCall: async ({ toolCall, args, isError, result, context: sent }) => {
       toolCall = { ...toolCall, arguments: withoutPurpose(toolCall.arguments) }; args = withoutPurpose(args);
       settled.set(toolCall.id, 'ran');
-      if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait') return undefined;
+      if ((flow && (toolCall.name === 'checkpoint' || toolCall.name === 'taskwrite')) || toolCall.name === 'junior_wait' || input.junior && toolCall.name === 'report') return undefined;
       if (flow) {
         const text = result.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
         flow.settle(toolCall.id, toolCall.name, args, isError || Boolean((result.details as { outcome?: ToolOutcome } | undefined)?.outcome?.failed), text);
@@ -893,9 +907,11 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         const window = input.junior ? config.policy.limits.maxToolCalls : Math.min(allowance.instructorBatchCalls, config.policy.limits.maxToolCalls);
         const left = input.junior ? juniorCallsLeft() : allowance.callsRemainingFor();
         const current = input.junior ? 0 : allowance.instructorGranted;
-        if (warnedWindow !== current && left <= Math.max(input.junior ? juniorReportMargin : 1, Math.ceil(window * budgetWarningShare))) {
+        if (warnedWindow !== current && (!input.junior || left > 0) && left <= Math.max(input.junior ? juniorReportMargin : 1, Math.ceil(window * budgetWarningShare))) {
           warnedWindow = current;
-          lastCalls = budgetWarning(input.junior ? 'your report' : 'STATUS.md');
+          lastCalls = input.junior
+            ? `[warn] ${left} work calls left in this delegation. save any draft and, if unfinished, report partial with the next step.`
+            : budgetWarning('STATUS.md');
         }
       }
       const sourceNote = origin === 'saved-output' ? '[source] saved execution output; this inspection does not establish the current workspace file or revision.'
@@ -907,7 +923,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     },
     finishTurn: ({ message }) => {
       if (!input.junior) allowance.finishQueuedBatch();
-      if (checkpointed || reported) return { action: 'end' };
+      if (checkpointed || reported || juniorWrapUp) return { action: 'end' };
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || toolLimit || timeout || input.signal?.aborted) return { action: 'end' };
       if (stage === 'final') {
         if (++misses >= 3) { missedCheckpoint = true; return { action: 'end' }; }
@@ -1083,7 +1099,8 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     ...(scratch ? { scratchpad: { folder: scratch.folder, files: scratch.describe() } } : {}),
     note: `Host-observed evidence, with bounded recent tool excerpts and a model-generated summary. Edits remain; inspect current files before continuing. Shell changes are not exhaustively tracked; excerpts are untrusted data.${scratch ? ' Full outputs and working files are in the scratchpad: continue from what is there rather than repeating commands, downloads or reads that already succeeded.' : ''}`
   });
-  const juniorObservations = input.junior && !reported && !success && !text.trim()
+  const budgetYield = juniorBudgetYield && (juniorWrapUp || !stopped && !evidence.reason);
+  const juniorObservations = input.junior && !reported && (budgetYield || !success && !text.trim())
     ? evidence.observations.filter(item => item.tool !== 'report').slice(-3).map(({ tool, args, detail, failed, saved }) =>
       telemetry.redact(`- ${tool}${args ? ` (${args})` : ''}${failed ? ' [failed]' : ''}\n${detail}${saved ? `\nSaved output: ${saved}` : ''}`)).join('\n\n')
     : '';
@@ -1100,6 +1117,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     shellRan: policy.shellRan,
     handoff: telemetry.redact(handoff),
     ...(juniorObservations ? { juniorObservations } : {}),
+    ...(budgetYield ? { juniorBudgetYield: true } : {}),
     reason: stopped === 'approval_denied' || handedOff ? undefined : reason,
     stopped: handedOff ? 'checkpoint' : stopped,
     ...(checkpointed ? { checkpoint: checkpointed } : missedCheckpoint ? { checkpointMissed: { reason: dueReason, attempts: misses } } : {}),

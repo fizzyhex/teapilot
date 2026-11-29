@@ -75,8 +75,8 @@ it('reserves known sibling delegations before the first junior can spend their c
   expect(juniorCount).toBe(2);
   const delegated = (await events(f.config)).filter(event => event.type === 'delegate');
   expect(delegated).toHaveLength(2);
-  expect(delegated[0]).toMatchObject({ allocation: 10, toolCalls: 7 });
-  expect(delegated[1].toolCalls).toBeGreaterThanOrEqual(1);
+  expect(delegated[0]).toMatchObject({ allocation: 10, toolCalls: 6, reportSource: 'tool' });
+  expect(delegated[1]).toMatchObject({ allocation: 10, toolCalls: 0, reportSource: 'tool' });
 });
 
 it('pauses only the instructor attempt while a post-junior continuation approval waits', async () => {
