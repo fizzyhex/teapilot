@@ -63,7 +63,7 @@ function pointer(context, point, width, height, scale = 1) {
   const top = Math.max(margin, Math.min(y - labelHeight / 2, height - margin - labelHeight));
   context.beginPath();
   context.roundRect(left, top, labelWidth, labelHeight, 5);
-  context.fillStyle = outline;
+  context.fillStyle = 'rgba(21, 21, 27, 0.75)';
   context.fill();
   context.fillStyle = green;
   context.fillText(label, left + 8, top + labelHeight / 2, labelWidth - 16);

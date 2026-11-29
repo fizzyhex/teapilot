@@ -9,7 +9,7 @@ import type { AddressPolicy } from '../policy.js';
 import { Cdp, CdpTimeout } from './cdp.js';
 import { PageControls, type InputObserver, type Point } from './controls.js';
 import { PageHost, type Refusal, type SiteFiles } from './host.js';
-import { helperSource } from './input.js';
+import { helperSource, type ViewportImage } from './input.js';
 import { pointerLockShim } from './pointer.js';
 import { webrtcGuard } from './webrtc.js';
 
@@ -400,7 +400,7 @@ export class PageSession {
   }
 
   /** Runs `script`, the body of an async function, with the input helpers; its return value comes back as JSON. */
-  async run(script: string, timeoutMs: number, signal?: AbortSignal, input?: InputObserver): Promise<ScriptResult> {
+  async run(script: string, timeoutMs: number, signal?: AbortSignal, input?: InputObserver, image?: ViewportImage): Promise<ScriptResult> {
     if (!this.open) throw new Error('no page is open');
     if (signal?.aborted) return { cancelled: true };
     if (this.active) throw new Error('a page script is already running');
@@ -411,7 +411,7 @@ export class PageSession {
     const before = this.navigationVersion;
     let interrupted = false;
     let outcome: { value?: unknown; error?: string };
-    try { outcome = await this.evaluate(`(async () => {const __teapilotRun = ${JSON.stringify(id)};${helperSource}\nreturn await (async () => {\n${script}\n})();\n})()`, timeoutMs, running); }
+    try { outcome = await this.evaluate(`(async () => {const __teapilotRun = ${JSON.stringify(id)};const __teapilotImage = ${JSON.stringify(image ?? null)};${helperSource}\nreturn await (async () => {\n${script}\n})();\n})()`, timeoutMs, running); }
     catch (error) {
       if (running.aborted) return { cancelled: true };
       if (error instanceof CdpTimeout) return { timedOut: true };

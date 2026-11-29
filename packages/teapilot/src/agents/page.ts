@@ -11,6 +11,7 @@ import { CdpTimeout } from '../web/page/cdp.js';
 import type { Point } from '../web/page/controls.js';
 import { diffScreens } from '../web/page/diff.js';
 import type { SiteFiles } from '../web/page/host.js';
+import type { ViewportImage } from '../web/page/input.js';
 import type { ViewMode, ViewPointer } from '../web/page/render-view.mjs';
 import { fullPageLimit, PageSession, viewportOf, type PageEvents, type ScriptResult } from '../web/page/session.js';
 import { noteViewed } from '../web/page/viewed.js';
@@ -38,7 +39,7 @@ export interface PageToolOptions {
   run?: Runner; address?: AddressPolicy;
 }
 
-interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point; pointer?: ViewPointer }
+interface Open { session: PageSession; cancel: AbortController; timer?: NodeJS.Timeout; shots: Map<string, Buffer>; diffs: number; key: string; root: string; viewer?: string; mouse?: Point; pointer?: ViewPointer; image?: ViewportImage }
 /** One tab per conversation (or root), kept between turns while it is in use and closed when it is not. */
 const tabs = new Map<string, Open>();
 const closing = new Map<string, Promise<void>>();
@@ -199,7 +200,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     return shot;
   }
 
-  async function present(views: PageViews, observe: ReturnType<typeof observation>, shot: Awaited<ReturnType<PageSession['screenshot']>> | undefined, full: boolean, report: string[], images: ImageContent[]): Promise<Buffer | undefined> {
+  async function present(open: Open, views: PageViews, observe: ReturnType<typeof observation>, shot: Awaited<ReturnType<PageSession['screenshot']>> | undefined, full: boolean, report: string[], images: ImageContent[]): Promise<Buffer | undefined> {
     const frame = shot && views.frame(shot);
     let png: Buffer | undefined;
     if (observe.save) {
@@ -215,14 +216,16 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     const image = await modelImage(png, 'image/png');
     if (!image) return viewport;
     images.push(image);
+    open.image = undefined;
     if (observe.modes[0] !== 'default') return viewport;
     // The PNG's IHDR gives the screenshot dimensions before modelImage scales it.
     const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
     const size = modelImageSize(width, height);
     if (full) report.push(`full-page image: ${size.width}×${size.height}. use a viewport screenshot for click coordinates.`);
-    else if (size.width !== width || size.height !== height) {
-      report.push(`screenshot: ${size.width}×${size.height} pixels for a ${width}×${height} css viewport. for click({x, y}), multiply image x by ${width}/${size.width} and y by ${height}/${size.height}.`);
-    } else report.push(`screenshot: ${width}×${height} css pixels.`);
+    else {
+      open.image = { ...size, cssWidth: width, cssHeight: height };
+      report.push(`screenshot: ${size.width}×${size.height} pixels. use click({imageX, imageY}) for image pixels and click({x, y}) for css coordinates like those on the cursor label.`);
+    }
     return viewport;
   }
 
@@ -244,7 +247,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
       await views.start();
       // A recording without a script shows the page for a few seconds, for its animations.
       const body = script ?? (video ? 'await sleep(3000);' : undefined);
-      if (body) result = await session.run(body, Math.min(scriptMs.max, Math.max(1000, (seconds ?? scriptMs.default / 1000) * 1000)), signal, views.input);
+      if (body) result = await session.run(body, Math.min(scriptMs.max, Math.max(1000, (seconds ?? scriptMs.default / 1000) * 1000)), signal, views.input, open.image);
     } finally {
       open.pointer = views.pointer;
       open.mouse = views.mousePosition ?? open.mouse;
@@ -254,7 +257,10 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     if (!script || !result) return true;
     if (result.timedOut) report.push(`script timed out after ${seconds ?? scriptMs.default / 1000}s. further input from it is disabled.`);
     else if (result.cancelled) report.push('script cancelled. further input from it is disabled.');
-    else if (result.navigated) report.push(`script: the page navigated to ${session.shortUrl(result.navigated)}.`);
+    else if (result.navigated) {
+      open.image = undefined;
+      report.push(`script: the page navigated to ${session.shortUrl(result.navigated)}.`);
+    }
     else if (result.error) report.push(`script threw: ${clip(result.error, 1500)}`);
     else if (result.value !== undefined) report.push(`script returned: ${clip(typeof result.value === 'string' ? result.value : JSON.stringify(result.value, null, 1), 3000)}`);
     else report.push('script finished.');
@@ -274,7 +280,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
     report.push(`pointer lock: ${states}. moveBy ${session.pointerLockActive ? 'sends camera input' : 'moves the cursor'}.`);
   }
 
-  const scriptHelp = 'the body of an async function run in the page; return a value to see it. use await fill(css selector or element, text) to replace a text field, and await click(css selector, element, "text=Continue", or {x, y} in viewport css pixels; none clicks the centre). use coordinates for controls drawn on a canvas. click also accepts button:has-text("Continue") and uses associated labels for hidden checkboxes and radios. other helpers: move(target, {steps, duration: ms}), moveBy(dx, dy, {steps, duration: ms}) for cursor offsets in css pixels or camera input under pointer lock, mouseDown(button), mouseUp(button), drag(from, to), wheel(dy, target), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), sleep(ms), waitFor(css selector or fn, ms); $ and $$ query by css. viewport x increases right and y increases down, so positive dy moves an unlocked cursor down. held inputs release when the script ends.';
+  const scriptHelp = 'the body of an async function run in the page; return a value to see it. use await fill(css selector or element, text) to replace a text field, and await click(css selector, element, "text=Continue", or coordinates; none clicks the centre). point targets take {imageX, imageY} from the last inline viewport screenshot or {x, y} in viewport css pixels. use coordinates for controls drawn on a canvas. click also accepts button:has-text("Continue") and uses associated labels for hidden checkboxes and radios. other helpers: move(target, {steps, duration: ms}), moveBy(dx, dy, {steps, duration: ms}) for cursor offsets in css pixels or camera input under pointer lock, mouseDown(button), mouseUp(button), drag(from, to), wheel(dy, target), press(key, {hold: ms}), keyDown(key), keyUp(key), type(text), sleep(ms), waitFor(css selector or fn, ms); $ and $$ query by css. viewport x increases right and y increases down, so positive dy moves an unlocked cursor down. held inputs release when the script ends.';
   const scriptPathParameter = Type.Optional(Type.String({ description: 'run saved javascript from this workspace or .tmp-scratchpad/ path as an async function body. use instead of script.' }));
   const diffParameter = Type.Optional(Type.Boolean({ description: 'compare the screenshot with your last look and report visible changes (default false).' }));
   const observeParameter = Type.Optional(StringEnum(observationModes, { default: 'none', description: 'observation output: inline, scratchpad file, or none.' }));
@@ -331,6 +337,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         open.viewer = undefined;
         open.mouse = undefined;
         open.pointer = undefined;
+        open.image = undefined;
         try { loaded = await session.navigate(url ?? `${session.host.origin}/${local!.split('/').map(encodeURIComponent).join('/')}`, viewport); }
         catch (error) {
           if (!(error instanceof CdpTimeout)) throw error;
@@ -353,7 +360,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         running.throwIfAborted();
         const capture = observe.modes.includes('default') || args.diff || Boolean(file && !file.video);
         const shot = capture ? await look(open, full, Boolean(args.diff), report, running) : undefined;
-        await present(views, observe, shot, full, report, images);
+        await present(open, views, observe, shot, full, report, images);
         report.push(...eventLines(session.takeEvents(), session));
         if (observe.outline && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
         if (file && (file.video || shot)) report.push(await saved(file, shot?.png ?? Buffer.alloc(0)));
@@ -405,7 +412,7 @@ export function pageTools(options: PageToolOptions): AgentTool[] {
         running.throwIfAborted();
         const capture = observe.modes.includes('default') || args.diff || Boolean(file && !file.video);
         const shot = capture ? await look(open, false, Boolean(args.diff), report, running) : undefined;
-        const viewport = await present(views, observe, shot, false, report, images);
+        const viewport = await present(open, views, observe, shot, false, report, images);
         report.push(...eventLines(session.takeEvents(), session));
         if (observe.outline && session.open) report.push('outline:', clip(await session.outline().catch(() => '(unavailable)'), 3000));
         if (file && (file.video || shot)) report.push(await saved(file, shot?.png ?? Buffer.alloc(0)));

@@ -27,6 +27,13 @@ export function modifierBits(modifiers: unknown): number {
   return (list.includes('Alt') ? 1 : 0) | (list.some(entry => ['Control', 'Ctrl'].includes(entry)) ? 2 : 0) | (list.some(entry => ['Meta', 'Cmd'].includes(entry)) ? 4 : 0) | (list.includes('Shift') ? 8 : 0);
 }
 
+export interface ViewportImage {
+  width: number;
+  height: number;
+  cssWidth: number;
+  cssHeight: number;
+}
+
 /**
  * The helpers a page script gets, as source. Each sends real (trusted) input through the browser rather than a
  * synthetic event, which pages such as games and anything needing a user gesture ignore. They reach the host
@@ -68,7 +75,18 @@ const __resolve = target => {
 };
 const __point = target => {
   if (target === undefined) return { x: innerWidth / 2, y: innerHeight / 2 };
-  if (target && typeof target === 'object' && !(target instanceof Element)) return { x: Number(target.x), y: Number(target.y) };
+  if (target && typeof target === 'object' && !(target instanceof Element)) {
+    if ('imageX' in target || 'imageY' in target) {
+      const { imageX, imageY } = target;
+      if (!__teapilotImage) throw new Error('image coordinates need an inline viewport screenshot first');
+      const { width, height, cssWidth, cssHeight } = __teapilotImage;
+      if (!Number.isFinite(imageX) || !Number.isFinite(imageY) || imageX < 0 || imageX >= width || imageY < 0 || imageY >= height) {
+        throw new Error('image coordinates must be inside the ' + width + '×' + height + ' screenshot');
+      }
+      return { x: imageX * cssWidth / width, y: imageY * cssHeight / height };
+    }
+    return { x: Number(target.x), y: Number(target.y) };
+  }
   const element = typeof target === 'string' ? document.querySelector(target) : target;
   if (!element) throw new Error('no element matches ' + target);
   element.scrollIntoView({ block: 'center', inline: 'center' });

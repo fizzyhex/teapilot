@@ -304,30 +304,31 @@ canvas.addEventListener('click', event => {
   const reopened = await view!.execute('reopen', { path: '.', observe: 'inline' });
   expect(reopened.content[0]).toMatchObject({ text: expect.not.stringContaining('since your last look') });
   expect(reopened.content[1]).toMatchObject({ type: 'image' });
-  const compared = await view!.execute('compare', { path: '.', diff: true });
+  const compared = await view!.execute('compare', { path: '.', diff: true, script: 'await click({imageX: 512, imageY: 460})' });
   expect(compared.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
+  expect(compared.content[0]).toMatchObject({ text: expect.stringContaining('image coordinates need an inline viewport screenshot first') });
   const before = await previewOpenPage(f.cwd, 'alice', false);
   expect(before?.length).toBeGreaterThan(0);
   expect(await previewOpenPage(f.cwd, 'bob', false)).toBeUndefined();
   expect(frames).toHaveLength(0);
   const initial = await act!.execute('2', { observe: 'inline' });
-  expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels for a 1280×800 css viewport') });
+  expect(initial.content[0]).toMatchObject({ text: expect.stringContaining('1024×640 pixels. use click({imageX, imageY})') });
   expect(initial.content[1]).toMatchObject({ type: 'image' });
   expect(frames.at(-1)).toEqual(before);
   const missing = await act!.execute('3', { script: "await click('text=Done')", screenshot: false });
   expect(missing.details).toMatchObject({ outcome: { failed: true } });
-  const click = await act!.execute('4', { observe: 'inline', script: 'await click({x: 512 * 1280 / 1024, y: 460 * 800 / 640}); return window.selected' });
+  const click = await act!.execute('4', { observe: 'inline', script: 'await click({imageX: 512, imageY: 460}); return window.selected' });
   expect(click.content[0]).toMatchObject({ text: expect.stringContaining('script returned: true') });
   expect(click.content[0]).toMatchObject({ text: expect.not.stringContaining('since your last look') });
   const inline = click.content[1];
   expect(inline?.type).toBe('image');
   if (inline?.type === 'image') {
-    expect(await viewPixel(Buffer.from(inline.data, 'base64'), 532, 454)).toEqual([21, 21, 27, 255]);
+    expect(await viewPixel(Buffer.from(inline.data, 'base64'), 532, 454)).toEqual([80, 80, 84, 255]);
   }
   const current = await previewOpenPage(f.cwd, 'operator', true);
   expect(current).toEqual(frames.at(-1));
   expect(await viewPixel(current!, 643, 582)).toEqual([89, 255, 66, 255]);
-  expect(await viewPixel(current!, 665, 567)).toEqual([21, 21, 27, 255]);
+  expect(await viewPixel(current!, 665, 567)).toEqual([80, 80, 84, 255]);
   const refreshed = await act!.execute('5', { diff: true });
   expect(refreshed.content[0]).toMatchObject({ text: expect.stringContaining('nothing visible changed') });
   expect(await viewPixel(frames.at(-1)!, 643, 582)).toEqual([255, 255, 255, 255]);
@@ -336,7 +337,7 @@ canvas.addEventListener('click', event => {
   expect(scrolled.content).toHaveLength(1);
   expect(frames).toHaveLength(5);
   expect(await viewPixel(frames.at(-1)!, 643, 407)).toEqual([89, 255, 66, 255]);
-  expect(await viewPixel(frames.at(-1)!, 665, 392)).toEqual([21, 21, 27, 255]);
+  expect(await viewPixel(frames.at(-1)!, 665, 392)).toEqual([80, 80, 84, 255]);
   expect(await previewOpenPage(f.cwd, 'alice', false)).toEqual(frames.at(-1));
   const [red, green] = await viewPixel(frames.at(-1)!, 640, 522);
   expect(green! - red!).toBeGreaterThan(80);
