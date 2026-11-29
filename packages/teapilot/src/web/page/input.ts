@@ -8,17 +8,28 @@ const named: Record<string, { code: string; keyCode: number; text?: string }> = 
   ...Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`F${index + 1}`, { code: `F${index + 1}`, keyCode: 112 + index }])),
 };
 const aliases: Record<string, string> = { Space: ' ', Esc: 'Escape', Up: 'ArrowUp', Down: 'ArrowDown', Left: 'ArrowLeft', Right: 'ArrowRight', Return: 'Enter', Ctrl: 'Control', Cmd: 'Meta' };
-const symbols: Record<string, string> = { '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', '`': 'Backquote' };
+// Printable symbols on a US keyboard, with their physical codes and Windows virtual key codes.
+const symbols: Record<string, [code: string, keyCode: number]> = {
+  '-': ['Minus', 189], '=': ['Equal', 187], '[': ['BracketLeft', 219], ']': ['BracketRight', 221], '\\': ['Backslash', 220],
+  ';': ['Semicolon', 186], "'": ['Quote', 222], ',': ['Comma', 188], '.': ['Period', 190], '/': ['Slash', 191], '`': ['Backquote', 192],
+};
+const shifted: Record<string, string> = {
+  '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
+  '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/', '~': '`',
+};
 
 /** Input.dispatchKeyEvent's fields for a key, or undefined for a name Chrome would not know. */
-export function keyEvent(name: string): { key: string; code: string; windowsVirtualKeyCode: number; text?: string } | undefined {
+export function keyEvent(name: string): { key: string; code: string; windowsVirtualKeyCode: number; text?: string; unmodifiedText?: string } | undefined {
   const key = aliases[name] ?? name;
   const known = named[key];
   if (known) return { key, code: known.code, windowsVirtualKeyCode: known.keyCode, ...known.text ? { text: known.text } : {} };
   if ([...key].length !== 1) return undefined;
-  const upper = key.toUpperCase();
-  const code = /[a-z]/i.test(key) ? `Key${upper}` : /\d/.test(key) ? `Digit${key}` : symbols[key] ?? '';
-  return { key, code, windowsVirtualKeyCode: /[a-z\d]/i.test(key) ? upper.charCodeAt(0) : 0, text: key };
+  const unmodifiedText = shifted[key];
+  const base = unmodifiedText ?? key;
+  const upper = base.toUpperCase();
+  const code = /[a-z]/i.test(base) ? `Key${upper}` : /\d/.test(base) ? `Digit${base}` : '';
+  const [physicalCode, keyCode] = symbols[base] ?? [code, code ? upper.charCodeAt(0) : 0];
+  return { key, code: physicalCode, windowsVirtualKeyCode: keyCode, text: key, ...unmodifiedText ? { unmodifiedText } : {} };
 }
 
 /** Input.dispatch*Event's modifier bits. */

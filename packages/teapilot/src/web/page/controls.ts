@@ -89,13 +89,14 @@ export class PageControls {
   private async key(down: boolean, name: string, modifiers: number, signal = this.signal): Promise<void> {
     const event = keyEvent(name);
     if (!event) throw new Error(`unknown key ${JSON.stringify(name)}; use KeyboardEvent.key names such as ArrowUp, Enter or a`);
-    const { text, ...rest } = event;
+    const { text, unmodifiedText, ...rest } = event;
     const id = event.code || event.key;
     if (down) this.keys.set(id, name);
     const pressed = [...this.keys].flatMap(([key, value]) => down || key !== id ? [value] : []);
     await this.send('Input.dispatchKeyEvent', {
-      type: down ? text ? 'keyDown' : 'rawKeyDown' : 'keyUp', modifiers: modifiers | modifierBits(pressed), ...rest,
-      ...(down && text ? { text, unmodifiedText: text } : {}),
+      type: down ? text ? 'keyDown' : 'rawKeyDown' : 'keyUp',
+      modifiers: modifiers | modifierBits(pressed) | (unmodifiedText ? 8 : 0), ...rest,
+      ...(down && text ? { text, unmodifiedText: unmodifiedText ?? text } : {}),
     }, signal);
     if (!down) this.keys.delete(id);
   }

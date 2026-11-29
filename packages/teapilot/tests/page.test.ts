@@ -343,6 +343,36 @@ canvas.addEventListener('click', event => {
   expect(green! - red!).toBeGreaterThan(80);
 });
 
+it.skipIf(!bin)('types URL punctuation as physical keys in canvas fields', { timeout: 120_000 }, async () => {
+  const f = await fixture(); cleanups.push(closePages, f.cleanup);
+  await writeFile(join(f.cwd, 'index.html'), `<!doctype html><canvas tabindex="0"></canvas><input><script>
+const canvas = document.querySelector('canvas');
+window.typed = '';
+window.colon = [];
+for (const kind of ['keydown', 'keyup']) {
+  canvas.addEventListener(kind, event => {
+    if (event.key === ':') window.colon.push([kind, event.code, event.keyCode, event.shiftKey, event.isTrusted]);
+    if (event.key.length === 1 && (kind === 'keydown' || !event.code)) window.typed += event.key;
+  });
+}
+</script>`);
+  const scratch = join(f.cwd, '.tmp-scratchpad');
+  const policy = new ExecutionPolicy(f.cwd, f.config, async () => false, undefined, scratch, true);
+  const [view, act] = pageTools({ policy, bin: bin!, stateDir: f.config.stateDir, vision: false, scratch });
+  await view!.execute('open', { path: '.', observe: 'none' });
+  const url = 'wss://relay.example.test/';
+  const result = await act!.execute('type', { observe: 'none', script: `
+await click('canvas');
+await type(${JSON.stringify(url)});
+await click('input');
+await type(${JSON.stringify(url)});
+return JSON.stringify([window.typed, $('input').value, window.colon]);
+` });
+  expect(result.content).toEqual([expect.objectContaining({ text: `script returned: ${JSON.stringify([url, url, [
+    ['keydown', 'Semicolon', 186, true, true], ['keyup', 'Semicolon', 186, true, true],
+  ]])}` })]);
+});
+
 it.skipIf(!bin)('runs saved moves and releases input on completion, timeout and abort', { timeout: 120_000 }, async () => {
   const f = await fixture(); cleanups.push(closePages, f.cleanup);
   const scratch = join(f.cwd, '.tmp-scratchpad');
