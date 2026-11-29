@@ -414,6 +414,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   type Stage = typeof stages[number];
   let stage: Stage = 'none', announced: Stage = 'none', dueReason: HandoffReason = 'tool_calls', misses = 0, missNotice = false, missedCheckpoint = false;
   let checkpointed: CheckpointRecord | undefined;
+  const checkpointUrgent = () => stage === 'urgent' || stage === 'final';
   const raise = (to: Stage, reason: HandoffReason) => {
     if (!checkpointing || checkpointed || stages.indexOf(to) <= stages.indexOf(stage)) return;
     stage = to; dueReason = reason;
@@ -925,6 +926,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       if (!input.junior) allowance.finishQueuedBatch();
       if (checkpointed || reported || juniorWrapUp) return { action: 'end' };
       if (capabilityDenied || policy.denied || evidence.reason || searchFailed || toolLimit || timeout || input.signal?.aborted) return { action: 'end' };
+      if (checkpointUrgent() && message.stopReason === 'error' && inference.termination?.failure === 'empty_grammar_stack') return { action: 'end' };
       if (stage === 'final') {
         if (++misses >= 3) { missedCheckpoint = true; return { action: 'end' }; }
         missNotice = true;
@@ -1074,6 +1076,13 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     return content.length ? [{ ...message, content }] : [];
   });
   const stopped = capabilityDenied || policy.denied ? 'approval_denied' : input.signal?.aborted ? 'cancelled' : searchFailed ? 'search_unavailable' : timeout ? 'timeout' : toolLimit ? 'tool_limit' : planRepair && !planText(text) && looksLikePlan(text) ? 'invalid_plan' : stop;
+  if (!checkpointed && flow?.canCheckpoint && checkpointUrgent() && stopped === 'provider_error'
+      && inference.termination?.failure === 'empty_grammar_stack' && !recovery.checkpointGrammarRecovered) {
+    checkpointed = await flow.checkpoint({ reason: dueReason, forced: true, attempts: misses + 1 });
+    recovery.checkpointGrammarRecovered = true;
+    await telemetry.event('checkpoint_saved', { generation: checkpointed.generation, reason: dueReason, forced: true,
+      attempts: misses + 1, failure: inference.termination.failure, responseId: inference.termination.responseId });
+  }
   // A server that says the model called a tool but sends no call it could parse leaves nothing to run or show.
   const lostCall = last?.role === 'assistant' && lost(last);
   // Running out of tokens with only thinking to show is overthinking; with an answer or a call under way, the reply was too long.

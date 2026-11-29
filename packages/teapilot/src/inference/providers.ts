@@ -95,7 +95,7 @@ export interface InferenceState {
   /** Server-side failure text, kept only when it matches a known load/runtime signature. */
   providerDetail?: string;
   /** Protocol metadata only: never provider text or tool arguments. Replaced on each call. */
-  termination?: { responseId?: string; finishReason?: string; eosReason?: string; toolData: boolean; malformedTools?: boolean; parsedCalls: number; outputLimit: number };
+  termination?: { responseId?: string; finishReason?: string; eosReason?: string; failure?: 'empty_grammar_stack'; toolData: boolean; malformedTools?: boolean; parsedCalls: number; outputLimit: number };
 }
 
 // Provider error bodies may reflect request content, so only messages that
@@ -316,6 +316,7 @@ export function guardedStream(
         }
         observed.toolArguments?.clear();
         state.termination = { responseId: observed.responseId, finishReason: observed.finishReason, eosReason: observed.eosReason,
+          failure: observed.grammarError ? 'empty_grammar_stack' : undefined,
           toolData: Boolean(observed.toolData), malformedTools: observed.malformedTools, parsedCalls: completed.content.filter(part => part.type === 'toolCall').length, outputLimit: maxTokens };
         const failed = completed.stopReason === 'error' || completed.stopReason === 'aborted' || observed.streamError;
         await telemetry.event('provider_termination', {
@@ -324,9 +325,9 @@ export function guardedStream(
           ...(failed && {
             stopReason: completed.stopReason, httpStatus: observed.status, streamDone: Boolean(observed.done),
             streamError: Boolean(observed.streamError), errorCode: observed.errorCode,
-            failure: observed.grammarError ? 'empty_grammar_stack' : observed.streamError ? 'error_frame'
+            failure: state.termination.failure ?? (observed.streamError ? 'error_frame'
               : stalled.signal.aborted ? 'stall_timeout' : options?.signal?.aborted ? 'aborted'
-              : completed.errorMessage === 'Stream ended without finish_reason' ? 'missing_finish_reason' : undefined,
+              : completed.errorMessage === 'Stream ended without finish_reason' ? 'missing_finish_reason' : undefined),
             elapsedMs: observed.sent === undefined ? undefined : Math.round(performance.now() - observed.sent),
             ...streamSpeed(observed, undefined),
           }),

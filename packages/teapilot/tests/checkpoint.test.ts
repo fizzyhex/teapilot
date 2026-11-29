@@ -270,6 +270,52 @@ describe('checkpoints through the host', () => {
     expect(sent(bodies.find(body => generation(body)))).toContain('do not reconstruct or replay the missing call');
     expect(bodies).toHaveLength(4);
   });
+
+  it.each([
+    { stage: 'urgent', reads: 7, repeat: false, recovered: true },
+    { stage: 'required', reads: 8, repeat: false, recovered: true },
+    { stage: 'required', reads: 8, repeat: true, recovered: true },
+    { stage: 'due', reads: 5, repeat: false, recovered: false },
+  ])('handles a grammar failure at a $stage checkpoint (repeat: $repeat)', async ({ stage, reads, repeat, recovered }) => {
+    let workCalls = 0;
+    const failed: any[] = [];
+    const resumed: any[] = [];
+    const f = await setup((body, req, res) => {
+      if (req.url === '/jev') return jev(res, 'coder.normal');
+      if (req.url?.endsWith('/models')) { res.end('{}'); return; }
+      if (generation(body) && !resumed.length) resumed.push(body);
+      if (generation(body) && !repeat) return completion(res, { text: 'finished from the completed work.' });
+      if (workCalls === reads * (generation(body) ? 2 : 1)) {
+        failed.push(body);
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ error: { code: 500, message: 'Unexpected empty grammar stack after accepting piece: page (1734)' } })}\n\n`);
+        return;
+      }
+      completion(res, { tool: { name: 'read', arguments: { path: `input-${workCalls++ % 12}.txt` } } });
+    });
+    f.config.policy.escalation.maxEscalations = 0;
+    const views: CheckpointView[] = [];
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'Inspect code', scratch: f.scratch }, {
+      approve: async () => true, onCheckpoint: async view => { views.push(view); return { action: 'continue' }; },
+    });
+    expect(result).toMatchObject({ success: recovered && !repeat, attempts: recovered ? 2 : 1 });
+    const log = await events(f.config);
+    expect(log.filter(event => event.type === 'tool' && event.name === 'read')).toHaveLength(reads * (repeat ? 2 : 1));
+    expect(failed).toHaveLength(repeat ? 2 : 1);
+    expect(toolNames(failed[0])).toContain('checkpoint');
+    expect(log.filter(event => event.type === 'checkpoint_due').at(-1)?.stage).toBe(stage === 'required' ? 'final' : stage);
+    if (recovered) {
+      expect(views.map(view => view.record.host)).toEqual([expect.objectContaining({ forced: true, attempts: 1, reason: 'tool_calls',
+        last: { tool: 'read', ok: true, call: expect.stringContaining(`input-${reads - 1}.txt`) } })]);
+      expect(sent(resumed[0])).toContain(`part ${reads - 1}`);
+      expect(sent(resumed[0])).not.toMatch(/\[checkpoint (due|required)\]/);
+      expect(latest(f.scratch)).toMatchObject({ generation: 1 });
+      expect(log.filter(event => event.type === 'checkpoint_saved')).toEqual([expect.objectContaining({ forced: true, failure: 'empty_grammar_stack' })]);
+    } else {
+      expect(views).toHaveLength(0);
+    }
+  });
+
   it('renews limits in the same context, without spending the window on the checkpoint', async () => {
     const bodies: any[] = [];
     const f = await setup((body, req, res) => {
