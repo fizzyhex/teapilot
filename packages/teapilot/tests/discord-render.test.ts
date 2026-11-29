@@ -35,19 +35,19 @@ it('folds a turn into one redacted status card with its latest steps', () => {
   let now = 0;
   const card = new StatusCard(text => text.replace('secret', '[REDACTED]'), { now: () => now, maxSteps: 2 });
   expect(card.push({ type: 'attempt_start' })).toBe(false);
-  expect(card.render()).toBe('🫖 thinking. ⋮ 0s');
+  expect(card.render()).toBe('🫖 thinking. · 0s');
   card.push({ type: 'tool_execution_start', tool: 'read', path: 'a.ts' });
   card.tick(); now = 65_000;
-  expect(card.render()).toBe('⚙️ running read a.ts.. ⋮ 1m 05s');
+  expect(card.render()).toBe('⚙️ running read a.ts.. · 1m 05s');
   card.push({ type: 'tool_execution_end', tool: 'read', path: 'a.ts' });
   card.push({ type: 'tool_execution_end', tool: 'bash', command: 'echo secret' });
   card.push({ type: 'tool_execution_end', tool: 'write', path: 'b_c.ts', size: 10, isError: true });
   card.reason('a'.repeat(300) + ' the <think>last</think> **thought**');
-  expect(card.render()).toBe(`🫖 thinking.. ⋮ 1m 05s\n-# … 1 earlier\n-# shell: echo \\[REDACTED\\]\n-# write b\\_c.ts (10 B) — failed\n-# 💭 …${'a'.repeat(139)} the last \\*\\*thought\\*\\*`);
-  expect(card.summary({ status: 'completed', spentUsd: 0.25, requestId: 'r1' })).toBe('-# Result: completed ⋮ 3 steps ⋮ 1m 05s');
+  expect(card.render()).toBe(`🫖 thinking.. · 1m 05s\n-# … 1 earlier\n-# shell: echo \\[REDACTED\\]\n-# write b\\_c.ts (10 B) — failed\n-# 💭 …${'a'.repeat(139)} the last \\*\\*thought\\*\\*`);
+  expect(card.summary({ status: 'completed', spentUsd: 0.25, requestId: 'r1' })).toBe('-# Result: completed · 3 steps · 1m 05s');
   // The turn's clock stops with it.
   now = 200_000;
-  expect(card.details('completed').text).toMatch(/^\*\*Turn details\*\* ⋮ completed ⋮ 3 steps ⋮ 1m 05s\n/);
+  expect(card.details('completed').text).toMatch(/^\*\*Turn details\*\* · completed · 3 steps · 1m 05s\n/);
   expect(card.details('completed').text).toContain('accounted $0.250000\nrequest r1');
 });
 
@@ -55,7 +55,7 @@ it('shows a quiet stop and keeps forensic details, including no-step requests', 
   const card = new StatusCard(text => text, { now: () => 0 });
   expect(card.summary({ status: 'cancelled', spentUsd: 0.000181, requestId: 'full-request-id', interruption: {
     reason: 'cancelled', edits: [{ path: 'file.md', size: 2048 }], shellRan: false,
-  } })).toBe('-# stopped ⋮ 0 steps ⋮ 0s');
+  } })).toBe('-# stopped · 0 steps · 0s');
   expect(card.details('cancelled').text).toContain('accounted $0.000181\nrequest full-request-id\nedited `file.md` (2 KB)\nchecks: not run after latest recorded edit');
 });
 
@@ -73,9 +73,9 @@ it('keeps cost, full request id and edit details when the log becomes an attachm
 it('escapes a preview that would start a list, and clears it when the message ends', () => {
   const card = new StatusCard(text => text);
   card.push({ type: 'text', text: '- first\n2. second' });
-  expect(card.render()).toBe('✍️ writing. ⋮ 0s\n-# \\- first 2. second');
+  expect(card.render()).toBe('✍️ writing. · 0s\n-# \\- first 2. second');
   card.push({ type: 'message_end' });
-  expect(card.render()).toBe('🫖 thinking. ⋮ 0s');
+  expect(card.render()).toBe('🫖 thinking. · 0s');
 });
 
 it('attaches the whole log when Details would not fit in one message', () => {
@@ -83,19 +83,19 @@ it('attaches the whole log when Details would not fit in one message', () => {
   card.reason('x'.repeat(3000));
   card.push({ type: 'tool_execution_end', tool: 'read', path: 'a.ts' });
   const details = card.details('completed');
-  expect(details.text).toBe('**Turn details** ⋮ completed ⋮ 1 step ⋮ 0s\nThe full log is attached.');
+  expect(details.text).toBe('**Turn details** · completed · 1 step · 0s\nThe full log is attached.');
   expect(details.file?.name).toBe('turn-details.md');
-  expect(details.file?.content).toBe(`completed ⋮ 1 step ⋮ 0s\n\n${'x'.repeat(3000)}\n\n- read a.ts\n`);});
+  expect(details.file?.content).toBe(`completed · 1 step · 0s\n\n${'x'.repeat(3000)}\n\n- read a.ts\n`);});
 
 it('shows a compaction while it runs, then lists it among the steps without counting it as one', () => {
   const card = new StatusCard(text => text);
   card.push({ type: 'tool_execution_end', tool: 'read', path: 'scene.py' });
   expect(card.push({ type: 'compaction_start', trigger: 'context' })).toBe(true);
-  expect(card.render()).toBe('🗜️ compacting earlier context. ⋮ 0s\n-# read scene.py');
+  expect(card.render()).toBe('🗜️ compacting earlier context. · 0s\n-# read scene.py');
   card.push({ type: 'compaction', trigger: 'context', tokensBefore: 14948, ms: 36_200 });
   card.push({ type: 'compaction_failed', trigger: 'history', ms: 400 });
-  expect(card.render()).toBe('🫖 thinking. ⋮ 0s\n-# read scene.py\n-# compacted earlier context (14.9k tokens) into a summary in 36s\n-# compacting earlier turns failed in 1s; carrying on without it');
-  expect(card.details('completed').text).toBe('**Turn details** ⋮ completed ⋮ 1 step ⋮ 0s\n- read scene.py\n- compacted earlier context (14.9k tokens) into a summary in 36s\n- compacting earlier turns failed in 1s; carrying on without it');
+  expect(card.render()).toBe('🫖 thinking. · 0s\n-# read scene.py\n-# compacted earlier context (14.9k tokens) into a summary in 36s\n-# compacting earlier turns failed in 1s; carrying on without it');
+  expect(card.details('completed').text).toBe('**Turn details** · completed · 1 step · 0s\n- read scene.py\n- compacted earlier context (14.9k tokens) into a summary in 36s\n- compacting earlier turns failed in 1s; carrying on without it');
 });
 
 it('coalesces frequent progress updates and delivers the latest on flush', async () => {
@@ -124,14 +124,14 @@ it('notes when the reply chain goes back further than could be fetched', () => {
 it('keeps a multi-line command on one small-text line', () => {
   const card = new StatusCard(text => text);
   card.push({ type: 'tool_execution_end', tool: 'bash', command: 'python -c "\nimport sys\nprint(1)\n"' });
-  expect(card.render()).toBe('🫖 thinking. ⋮ 0s\n-# shell: python -c " import sys print(1) "');
+  expect(card.render()).toBe('🫖 thinking. · 0s\n-# shell: python -c " import sys print(1) "');
 });
 
 it('lists a tip among the steps as a light bulb and its name', () => {
   const card = new StatusCard(text => text);
   card.push({ type: 'tool_execution_end', tool: 'write', path: 'bot.py' });
   expect(card.push({ type: 'tip', name: 'useJavascript' })).toBe(true);
-  expect(card.render()).toBe('🫖 thinking. ⋮ 0s\n-# write bot.py\n-# 💡 useJavascript');
+  expect(card.render()).toBe('🫖 thinking. · 0s\n-# write bot.py\n-# 💡 useJavascript');
 });
 
 describe('status card tasks', () => {
@@ -140,7 +140,7 @@ describe('status card tasks', () => {
     const task = { type: 'task', id: 't1', label: 'controls', state: 'blocked' };
     const blocker = { reason: 'missing API credentials', next: 'provide credentials or choose an offline approach', needsInput: true };
     card.push({ ...task, blocker });
-    expect(card.render()).toContain('⛔ t1 controls ⋮ blocked... missing API credentials\n-# needs your input: provide credentials or choose an offline approach');
+    expect(card.render()).toContain('⛔ t1 controls · blocked... missing API credentials\n-# needs your input: provide credentials or choose an offline approach');
     card.summary({ status: 'blocked', spentUsd: 0 });
     expect(card.details('blocked').text).toContain('needs your input: provide credentials');
     card.push({ ...task, blocker: { reason: 'private-token **unavailable**', next: 'try private-token' } });
@@ -162,17 +162,17 @@ describe('status card tasks', () => {
     expect(card.render()).toContain('more tasks (details)');
     for (const line of card.render().split('\n').filter(line => line.startsWith('-# needs your input:'))) expect(line).toBe(`-# needs your input: …${'n'.repeat(160)}`);
     const details = card.details('blocked');
-    expect(details.file?.content).toContain('t20 controls ⋮ blocked');
+    expect(details.file?.content).toContain('t20 controls · blocked');
   });
 
   it('lists delegated tasks while they are in progress, and drops them once settled', () => {
     const card = new StatusCard(text => text, { now: () => 0 });
     expect(card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'running' })).toBe(true);
     card.push({ type: 'task', id: 't2', label: 'controls', junior: 'junior-bravo', state: 'blocked' });
-    expect(card.render()).toContain('-# ♟️ t1 level data ⋮ junior-alfa ⋮ running');
-    expect(card.render()).toContain('-# ⛔ t2 controls ⋮ junior-bravo ⋮ blocked');
+    expect(card.render()).toContain('-# ♟️ t1 level data · junior-alfa · running');
+    expect(card.render()).toContain('-# ⛔ t2 controls · junior-bravo · blocked');
     card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'awaiting_verification' });
-    expect(card.render()).toContain('-# 🔎 t1 level data ⋮ junior-alfa ⋮ awaiting verification');
+    expect(card.render()).toContain('-# 🔎 t1 level data · junior-alfa · awaiting verification');
     card.push({ type: 'task', id: 't1', label: 'level data', junior: 'junior-alfa', state: 'verified' });
     card.push({ type: 'task', id: 't2', label: 'controls', junior: 'junior-bravo', state: 'cancelled' });
     expect(card.render()).not.toMatch(/t1|t2/);

@@ -63,7 +63,7 @@ export function elapsed(ms: number): string {
 
 /**
  * One status card per turn. While the turn runs it says what is happening now, lists the latest steps, and
- * previews the reasoning or answer being written in small text. `summary` collapses it to one line, and
+ * previews the reasoning or answer being written in small text. `summary` shows the result and output speed, and
  * `details` is the whole log for whoever asks.
  */
 const taskIcons: Record<string, string> = { open: '♟️', running: '♟️', awaiting_verification: '🔎', blocked: '⛔' };
@@ -126,13 +126,13 @@ export class StatusCard {
   /** The heartbeat: moves the card on when nothing else has, so it never looks stuck. */
   tick(): void { this.frame++; }
 
-  private speed(): string {
-    return this.outputTokensPerSecond === undefined ? '' : ` ⋮ ${this.outputTokensPerSecond} tp/s`;
+  private speedLine(prefix = '\n-# '): string {
+    return this.outputTokensPerSecond === undefined ? '' : `${prefix}${this.outputTokensPerSecond} tp/s`;
   }
 
   render(): string {
     const label = this.phase === 'running' && this.running ? `⚙️ running ${escapeMarkdown(this.running.slice(0, 120))}` : phases[this.phase];
-    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} ⋮ ${elapsed(this.now() - this.started)}${this.speed()}`;
+    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} · ${elapsed(this.now() - this.started)}${this.speedLine()}`;
     const last = this.steps.at(-1);
     const preview = this.phase === 'writing' && this.answer.trim() ? `-# ${escapeMarkdown(tail(this.redact(this.answer), 160))}`
       : this.phase === 'thinking' && last && 'reasoning' in last && last.reasoning.trim() ? `-# 💭 ${escapeMarkdown(tail(last.reasoning, 160))}` : undefined;
@@ -140,7 +140,7 @@ export class StatusCard {
     let shown = tools.slice(-(this.options.maxSteps ?? 8));
     const ongoing = [...this.tasks].filter(([, task]) => task.state !== 'verified' && task.state !== 'cancelled')
       .map(([id, task]) => {
-        const title = `-# ${taskIcons[task.state] ?? '♟️'} ${id} ${escapeMarkdown(task.label.slice(0, 60))}${task.junior ? ` ⋮ ${escapeMarkdown(task.junior)}` : ''} ⋮ ${task.state.replaceAll('_', ' ')}`;
+        const title = `-# ${taskIcons[task.state] ?? '♟️'} ${id} ${escapeMarkdown(task.label.slice(0, 60))}${task.junior ? ` · ${escapeMarkdown(task.junior)}` : ''} · ${task.state.replaceAll('_', ' ')}`;
         if (task.state !== 'blocked') return title;
         const reason = escapeMarkdown(tail(task.blocker?.reason ?? 'reason not recorded', 160));
         const next = task.blocker?.next ? `\n-# ${task.blocker.needsInput ? 'needs your input' : 'next'}: ${escapeMarkdown(tail(task.blocker.next, 160))}` : task.blocker?.needsInput ? '\n-# needs your input' : '';
@@ -155,25 +155,26 @@ export class StatusCard {
 
   private facts(status: string): string {
     const count = this.steps.filter(step => 'tool' in step).length;
-    return `${status} ⋮ ${count} step${count === 1 ? '' : 's'} ⋮ ${elapsed((this.ended ?? this.now()) - this.started)}${this.speed()}`;
+    return `${status} · ${count} step${count === 1 ? '' : 's'} · ${elapsed((this.ended ?? this.now()) - this.started)}`;
   }
-  /** The card once the turn has ended: one line, with the whole log behind Details. */
+  /** The card once the turn has ended, with the whole log behind Details. */
   summary(result: { status: string; spentUsd: number; requestId?: string; interruption?: Interruption }): string {
     this.ended ??= this.now();
     this.result = result;
-    return result.status === 'cancelled' || result.status === 'stopped' ? `-# ${this.facts('stopped')}` : `-# Result: ${this.facts(result.status)}`;
+    const headline = result.status === 'cancelled' || result.status === 'stopped' ? `-# ${this.facts('stopped')}` : `-# Result: ${this.facts(result.status)}`;
+    return headline + this.speedLine();
   }
   /** Every step, with the reasoning between them; attached as a file when too long for a message. */
   details(status: string): CardReply {
     const { steps } = this;
-    const title = `**Turn details** ⋮ ${this.facts(status)}`;
+    const title = `**Turn details** · ${this.facts(status)}${this.speedLine()}`;
     const diagnostics = this.result ? [
       `accounted $${this.result.spentUsd.toFixed(6)}`,
       this.result.requestId ? `request ${escapeMarkdown(this.redact(this.result.requestId))}` : undefined,
       this.result.interruption ? this.redact(interruptionDetails(this.result.interruption)) : undefined,
     ].filter(Boolean).join('\n') : '';
     const tasks = [...this.tasks].filter(([, task]) => task.state !== 'verified' && task.state !== 'cancelled').map(([id, task]) => {
-      const title = `${id} ${task.label} ⋮ ${task.state.replaceAll('_', ' ')}`;
+      const title = `${id} ${task.label} · ${task.state.replaceAll('_', ' ')}`;
       if (task.state !== 'blocked') return title;
       const next = task.blocker?.next ? `\n${task.blocker.needsInput ? 'needs your input' : 'next'}: ${task.blocker.next}` : task.blocker?.needsInput ? '\nneeds your input' : '';
       return `${title}... ${task.blocker?.reason ?? 'reason not recorded'}${next}`;
@@ -182,7 +183,7 @@ export class StatusCard {
     const text = [title, diagnostics || undefined, tasks ? escapeMarkdown(tasks) : undefined, markdown || (this.ended === undefined ? 'No steps yet.' : 'No steps.')].filter(Boolean).join('\n');
     if (text.length <= MESSAGE_LIMIT) return { text };
     const plain = steps.map(step => 'reasoning' in step ? `\n${step.reasoning.trim()}\n` : `- ${line(step)}`).join('\n');
-    return { text: `${title}\nThe full log is attached.`, file: { name: 'turn-details.md', content: `${this.facts(status)}\n\n${diagnostics ? `${diagnostics}\n\n` : ''}${tasks ? `${tasks}\n\n` : ''}${plain.trim()}\n` } };
+    return { text: `${title}\nThe full log is attached.`, file: { name: 'turn-details.md', content: `${this.facts(status)}${this.speedLine('\n')}\n\n${diagnostics ? `${diagnostics}\n\n` : ''}${tasks ? `${tasks}\n\n` : ''}${plain.trim()}\n` } };
   }
 }
 
