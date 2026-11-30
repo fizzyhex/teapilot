@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Message } from '@earendil-works/pi-ai';
@@ -143,6 +143,67 @@ it('shows nothing to a model that cannot see, and says so', async () => {
   expect(result.success, JSON.stringify(result)).toBe(true);
   expect(sentPictures(bodies[0])).toEqual([]);
   expect(JSON.stringify(bodies[0].messages)).toContain('You cannot see images or hear audio');
+});
+
+it.each([
+  { format: 'webp', frames: 2, width: 8 },
+  { format: 'webp', frames: 1, width: 8 },
+  { format: 'gif', frames: 3, width: 8 },
+  { format: 'gif', frames: 1, width: 8 },
+  { format: 'gif', frames: 2, width: IMAGE_SIDE + 16 },
+] as const)('reads a $format with $frames frame(s) at $width px', async ({ format, frames, width }) => {
+  const { createCanvas, GifEncoder, loadImage } = await canvasLibrary();
+  const canvas = createCanvas(width, 8);
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ff0000';
+  context.fillRect(0, 0, width, 8);
+  let original: Buffer;
+  if (format === 'gif') {
+    using encoder = new GifEncoder(width, 8, { repeat: 0 });
+    encoder.addFrame(Buffer.from(context.getImageData(0, 0, width, 8).data), width, 8, { delay: 100 });
+    for (const color of ['#0000ff', '#00ff00'].slice(0, frames - 1)) {
+      context.fillStyle = color;
+      context.fillRect(0, 0, width, 8);
+      encoder.addFrame(Buffer.from(context.getImageData(0, 0, width, 8).data), width, 8, { delay: 100 });
+    }
+    original = encoder.finish();
+  } else {
+    // Two lossless WebP frames, red then blue.
+    original = frames === 1 ? await canvas.encode('webp') : Buffer.from('UklGRoQAAABXRUJQVlA4WAoAAAACAAAABwAABwAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAcAAAcAAPQBAAJWUDhMDwAAAC8HwAEABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAcAAAcAAPQBAABWUDhMDwAAAC8HwAEABxDR//4HIqL/AQA=', 'base64');
+  }
+  const name = `emoji.${format}`;
+  const bodies: any[] = [];
+  const f = await setup((body, _req, res) => {
+    bodies.push(body);
+    if (bodies.length === 1) return completion(res, { tool: { name: 'read', arguments: { path: `.tmp-scratchpad/${name}` } } });
+    if (sentPictures(body).some(picture => /^data:image\/(webp|gif);/.test(picture))) { res.writeHead(400).end(); return; }
+    completion(res, { text: 'the preview is red' });
+  });
+  const scratch = f.store.scratch('dm:1');
+  await mkdir(scratch, { recursive: true });
+  const imagePath = join(scratch, name);
+  await writeFile(imagePath, original);
+  const result = await runAttempt({ ...f, ...f.base, prompt: `describe ${name}`, activePermissions: ['inference'], workspace: f.workspace, scratch });
+  expect(result).toMatchObject({ success: true, toolCalls: 1, turns: 2 });
+  const pictures = sentPictures(bodies[1]);
+  expect(pictures).toHaveLength(1);
+  expect(pictures[0]).toMatch(/^data:image\/(png|jpeg);base64,/);
+  const sent = JSON.stringify(bodies[1].messages);
+  if (frames > 1) {
+    expect(sent).toContain(`<tip> this ${format} has ${frames} frames - render it out as a contact sheet if you need to compare multiple frames, or study its motion.</tip>`);
+  } else {
+    expect(sent).not.toContain('<tip>');
+  }
+  const image = await loadImage(Buffer.from(pictures[0]!.split(',')[1]!, 'base64'));
+  expect(image.width).toBeLessThanOrEqual(IMAGE_SIDE);
+  const preview = createCanvas(image.width, image.height).getContext('2d');
+  preview.drawImage(image, 0, 0);
+  const [red, green, blue, alpha] = preview.getImageData(0, 0, 1, 1).data;
+  expect(red).toBeGreaterThan(240);
+  expect(green).toBeLessThan(16);
+  expect(blue).toBeLessThan(16);
+  expect(alpha).toBe(255);
+  expect(await readFile(imagePath)).toEqual(original);
 });
 
 it('admits a request with pictures that would be far over the limit counted as text', async () => {

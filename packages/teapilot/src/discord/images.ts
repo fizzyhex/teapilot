@@ -33,6 +33,57 @@ const signatures: Array<[string, (data: Buffer) => boolean]> = [
 export function sniffImage(head: Buffer): string | undefined {
   return signatures.find(([type, test]) => type !== 'image/bmp' && test(head))?.[0];
 }
+
+const gifColorTableBytes = (flags: number) => flags & 0x80 ? 3 * (2 << (flags & 7)) : 0;
+
+/** Counts GIF image blocks without scanning the compressed pixels or extension payloads for markers. */
+function gifFrames(data: Buffer): number {
+  if (data.length < 13) return 0;
+  let offset = 13 + gifColorTableBytes(data[10]!);
+  let frames = 0;
+  while (offset < data.length) {
+    const block = data[offset++];
+    if (block === 0x3b) return frames;
+    if (block === 0x2c && offset + 9 < data.length) {
+      offset += 9 + gifColorTableBytes(data[offset + 8]!) + 1; // Descriptor, local color table, LZW code size.
+      frames++;
+    } else if (block === 0x21) {
+      offset++; // Extension label.
+    } else {
+      return 0;
+    }
+    while (offset < data.length) {
+      const size = data[offset++]!;
+      if (!size) break;
+      offset += size;
+    }
+  }
+  return 0;
+}
+
+/** Counts top-level WebP animation frames, including RIFF padding when advancing past each chunk. */
+function webpFrames(data: Buffer): number {
+  const end = 8 + data.readUInt32LE(4);
+  if (end > data.length || end < 12) return 0;
+  let offset = 12;
+  let frames = 0;
+  while (offset + 8 <= end) {
+    const size = data.readUInt32LE(offset + 4);
+    if (size >= 16 && data.toString('ascii', offset, offset + 4) === 'ANMF') frames++;
+    offset += 8 + size + (size % 2);
+  }
+  return offset === end ? frames : 0;
+}
+
+/** Frame count from the original file, before the model's preview is resized or converted. */
+export function imageAnimation(data: Buffer): { format: 'gif' | 'webp'; frames: number } | undefined {
+  const type = sniffImage(data);
+  if (type !== 'image/gif' && type !== 'image/webp') return undefined;
+  const format = type === 'image/gif' ? 'gif' : 'webp';
+  const frames = format === 'gif' ? gifFrames(data) : webpFrames(data);
+  return frames > 1 ? { format, frames } : undefined;
+}
+
 /** An image's type and size, read from its bytes; undefined for anything that is not a readable image. */
 export async function imageInfo(data: Buffer): Promise<{ type: string; width: number; height: number } | undefined> {
   const type = signatures.find(([, test]) => test(data))?.[0];

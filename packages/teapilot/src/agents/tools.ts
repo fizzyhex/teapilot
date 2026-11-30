@@ -8,10 +8,11 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { Type } from '@earendil-works/pi-ai';
-import { sniffImage } from '../discord/images.js';
+import { imageAnimation, sniffImage } from '../discord/images.js';
 import { cleanChildEnvironment, protectedPart, within, type ExecutionPolicy } from '../execution/policy.js';
 import { IMAGE_MAX_BYTES, IMAGE_SIDE } from '../inference/context.js';
 import { gitBash } from '../execution/shell.js';
+import { modelImage } from '../workspace/images.js';
 import { ensureRipgrep, findBlender } from '../workspace/toolchain.js';
 import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
 
@@ -201,7 +202,33 @@ function seeingRead(root: string): AgentTool {
       return sniffImage(head.subarray(0, bytesRead)) ?? null;
     } finally { await file.close(); }
   };
-  return boundedRead(createReadTool(root, { operations: { readFile, access, detectImageMimeType }, resizeOptions: { maxWidth: IMAGE_SIDE, maxHeight: IMAGE_SIDE, maxBytes: IMAGE_MAX_BYTES } }));
+  const create = (load: (path: string) => Promise<Buffer>) => createReadTool(root, {
+    operations: { readFile: load, access, detectImageMimeType },
+    resizeOptions: { maxWidth: IMAGE_SIDE, maxHeight: IMAGE_SIDE, maxBytes: IMAGE_MAX_BYTES },
+  });
+  const tool: ReturnType<typeof create> = { ...create(readFile), execute: async (...args) => {
+    let animation: ReturnType<typeof imageAnimation>;
+    const result = await create(async path => {
+      const data = await readFile(path);
+      // Count the original frames even if pi turns the preview into a PNG while resizing it.
+      animation = imageAnimation(data);
+      return data;
+    }).execute(...args);
+    const preview = result.content.find(part => part.type === 'image');
+    let content = result.content;
+    if (preview && (preview.mimeType === 'image/webp' || preview.mimeType === 'image/gif')) {
+      const converted = await modelImage(Buffer.from(preview.data, 'base64'), preview.mimeType);
+      const note = { type: 'text' as const, text: converted ? '[showing a still preview]' : '[image omitted: could not make a still preview]' };
+      const replacement = converted ? [note, converted] : [note];
+      content = content.flatMap(part => part === preview ? replacement : [part]);
+    }
+    if (animation) {
+      const { format, frames } = animation;
+      content = [...content, { type: 'text', text: `<tip> this ${format} has ${frames} frames - render it out as a contact sheet if you need to compare multiple frames, or study its motion.</tip>` }];
+    }
+    return { ...result, content };
+  } };
+  return boundedRead(tool);
 }
 
 export interface SessionToolOptions {
