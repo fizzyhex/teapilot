@@ -8,7 +8,7 @@ import type { AccessAdmin } from './agents/access.js';
 import type { PlayContext } from './agents/play.js';
 import type { ConversationWorkspace } from './agents/workspace.js';
 import { runAttempt, type AttemptResult, type Resume } from './agents/run.js';
-import { tiers, type Config, type Tier, type TierPreference, type Workload } from './config.js';
+import type { Config, Tier, TierPreference, Workload } from './config.js';
 import { ExecutionPolicy, type Approve, type BeforeMutation } from './execution/policy.js';
 import { prepareConversation, type ConversationTurn, type TextContext, type EventSink } from './integration/events.js';
 import { formatInterruption, type Interruption } from './interruption.js';
@@ -21,7 +21,7 @@ import { checkSearch, searchRepair } from './search.js';
 import { repositoryPermissions, sideReadable, withPrerequisites, workloadFor, type Mode, type SessionGrants, type Permission } from './execution/grants.js';
 import { capabilityPlanner, conversationQuestions, playQuestion, readCasual, readPlayGrant, readRoutingPlan, readWebAutoGrant, teachatIdentityQuestion, readTeachatIdentity, type TeachatIdentityAnswer, type WebBasis } from './routing/intent.js';
 import { markWork } from './teachat/busy.js';
-import { directTier, effectiveProfile, modelFor, profileFor, thinkingFor } from './routing/execution.js';
+import { directTier, effectiveProfile, inklingEffortTiers, modelFor, profileFor, thinkingFor, tierOrder, usesInkling } from './routing/execution.js';
 import { WebController } from './web/controller.js';
 import { RequestRecovery } from './agents/recovery.js';
 import { holdPage } from './agents/page.js';
@@ -316,10 +316,13 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     const localOnline = physicalOnline.fast || physicalOnline.capable;
     let scope: { workload: Workload; tier: Tier } | undefined;
     const basePrompt = conversation.current;
+    const explicitTier = request.tier === 'auto' ? undefined : request.tier;
+    const defaultTier = usesInkling(config) ? inklingEffortTiers.medium : undefined;
     for (let index = 0; index <= config.policy.escalation.maxEscalations; index++) {
       if (request.signal?.aborted) return await finish(false, 'cancelled', 'Request cancelled.');
-      const candidates = capabilities(config, budget, localOnline, scope, { physicalOnline, explicitTier: request.tier && request.tier !== 'auto' ? request.tier : undefined, relatedLock: request.relatedTier });
-      if (request.tier && request.tier !== 'auto') for (const candidate of candidates) if (!candidate.id.endsWith(`.${request.tier}`)) candidate.availability = { available: false, reason: 'Outside explicit tier preference' };
+      const candidates = capabilities(config, budget, localOnline, scope, { physicalOnline, explicitTier, relatedLock: request.relatedTier });
+      const initialTier = explicitTier ?? (scope ? undefined : defaultTier);
+      if (initialTier) for (const candidate of candidates) if (!candidate.id.endsWith(`.${initialTier}`)) candidate.availability = { available: false, reason: explicitTier ? 'Outside explicit tier preference' : 'Outside default tier' };
       if (request.workload) for (const candidate of candidates) {
         if (!candidate.id.startsWith(`${request.workload}.`)) candidate.availability = { available: false, reason: 'Outside requested workload' };
       }
@@ -366,7 +369,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         ? [`${fallbackWorkload}.normal`, ...candidates.map(candidate => candidate.id)].find(id => id.startsWith(`${fallbackWorkload}.`) && candidates.some(candidate => candidate.id === id && assessCandidate(config, candidate).allowed))
         : undefined;
       const usedRoutingFallback = Boolean(decision?.status === 'no_decision' && fallbackSelection);
-      const directSelectionTier = scope?.tier ?? directTier(fallbackWorkload ?? 'ask', request.tier && request.tier !== 'auto' ? request.tier : undefined, basePrompt, request.relatedTier, Boolean(request.web));
+      const directSelectionTier = scope?.tier ?? directTier(fallbackWorkload ?? 'ask', initialTier, basePrompt, request.relatedTier, Boolean(request.web));
       selected = routedSelection ?? (decision ? fallbackSelection : candidates.find(c => c.id === `${fallbackWorkload ?? 'ask'}.${directSelectionTier}` && assessCandidate(config, c).allowed)?.id);
 
       if (!selected) {
@@ -429,12 +432,13 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         if (!approved) return await finish(false, 'approval_denied', 'Route was not approved.');
       }
       const [workload, tier] = selected.split('.') as [Workload, Tier];
+      const effort = thinkingFor(config, tier);
       // Surfaces decide how to show the turn from this: a conversational one gets no progress display.
       dependencies.onEvent?.({ type: 'route', capability: selected, casual });
-      dependencies.onProgress?.(`Executing ${selected} using ${modelFor(config, tier).id} (${thinkingFor(config, tier)}).`);
+      dependencies.onProgress?.(`Executing ${selected} using ${modelFor(config, tier).id} (${effort}).`);
       attempts++;
       models.push(modelFor(config, tier).id);
-      dependencies.onEvent?.({ type: 'attempt_start', attempt: attempts, model: modelFor(config, tier).id, tier });
+      dependencies.onEvent?.({ type: 'attempt_start', attempt: attempts, model: modelFor(config, tier).id, tier, effort });
       // A retry on the same model carries on from what it last saw, with this tier's settings, rather than starting
       // over from a summary of it and reading everything again.
       const resume = previous?.resume && previousTier && profileFor(previousTier).model === profileFor(tier).model ? previous.resume : undefined;
@@ -545,7 +549,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           task?.renewRequest(requestId, taskLimits());
           attempts++;
           models.push(modelFor(config, tier).id);
-          dependencies.onEvent?.({ type: 'attempt_start', attempt: attempts, model: modelFor(config, tier).id, tier, checkpoint: record.generation });
+          dependencies.onEvent?.({ type: 'attempt_start', attempt: attempts, model: modelFor(config, tier).id, tier, effort, checkpoint: record.generation });
           const withdrawn = searchDisabled ? ['web_search'] : [];
           // The orchestrator keeps its context, with its skills already in it, unless the context caused the handoff.
           const kept: Resume | undefined = !needsFreshContext(record) && previous.resume ? { ...previous.resume, messages: withoutCheckpointNotices(previous.resume.messages) } : undefined;
@@ -565,9 +569,10 @@ export async function runHost(config: Config, request: HostRequest, dependencies
           continue;
         }
         // Overthinking steps down to less reasoning on the same model; everything else steps up.
+        const order = tierOrder(config);
         const onward = previous.reason === 'overthinking'
-          ? tiers.slice(0, tiers.indexOf(tier)).reverse().filter(lower => profileFor(lower).model === profileFor(tier).model)
-          : tiers.slice(tiers.indexOf(tier) + 1);
+          ? order.slice(0, order.indexOf(tier)).reverse().filter(lower => profileFor(lower).model === profileFor(tier).model)
+          : order.slice(order.indexOf(tier) + 1);
         const fallback = onward.map(nextTier => {
           const candidate = capabilities(config, budget, localOnline, { workload, tier: nextTier }, { physicalOnline, relatedLock: request.relatedTier }).find(c => c.id === `${workload}.${nextTier}`)!;
           if (request.web && !modelFor(config, nextTier).toolCalling) candidate.availability = { available: false, reason: 'Web search requires tool calling' };

@@ -2,12 +2,13 @@ import { afterEach, expect, it } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig, ollamaReasoning, type Config, type ModelConfig } from '../src/config.js';
+import { inklingModelId, inklingReasoning, loadConfig, ollamaReasoning, type Config, type ModelConfig } from '../src/config.js';
 import { liveCheck } from '../src/diagnostics.js';
+import { runHost } from '../src/host.js';
 import { inferenceSchema, runInference } from '../src/integration/inference.js';
 import { profileAvailable } from '../src/routing/execution.js';
 import { applyReports, candidates } from '../src/setup/draft.js';
-import { completion, fixture, mockServer, type Handler } from './helpers.js';
+import { completion, fixture, jev, mockServer, type Handler } from './helpers.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -88,6 +89,43 @@ it('loads saved configurations without a protocol with unchanged behaviour', asy
   // A verified level the protocol cannot express is rejected rather than silently sent as nothing.
   await writeFile(join(directory, 'models.json'), JSON.stringify({ ...config.models, capable: { ...config.models.capable, reasoning: { type: 'reasoning_effort', values: { off: 'none' } } } }));
   await expect(loadConfig(directory, {})).rejects.toThrow('reasoning protocol');
+});
+
+it('migrates Inkling’s off payload and uses medium for an unpinned request', async () => {
+  const efforts: unknown[] = [];
+  const f = await local((body, request, response) => {
+    if (request.url === '/jev') { jev(response, 'ask.fast', 0.1); return; }
+    if (request.url?.endsWith('/models')) { response.end(JSON.stringify({ data: [{ id: inklingModelId }] })); return; }
+    efforts.push(body.chat_template_kwargs?.reasoning_effort);
+    completion(response, { text: 'done' });
+  });
+  const directory = await mkdtemp(join(tmpdir(), 'teapilot-inkling-'));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  const legacy = { type: 'chat_template_kwargs', values: { ...inklingReasoning.values, off: { reasoning_effort: 'none' } } };
+  const { high: _high, ...values } = legacy.values;
+  const model = { ...f.config.models.capable, id: inklingModelId, provider: 'llamacpp', reasoning: { ...legacy, values } };
+  await writeFile(join(directory, 'models.json'), JSON.stringify({
+    fast: { ...model, reasoningEfforts: ['off'] },
+    capable: { ...model, reasoningEfforts: ['off', 'low', 'medium', 'xhigh'] },
+  }));
+  const { models } = await loadConfig(directory, {});
+  f.config.models = models;
+  f.config.skills = { enabled: false };
+  for (const tier of [undefined, 'reasoning', 'normal', 'deep', 'fast'] as const) {
+    const result = await runHost(f.config, { cwd: f.cwd, prompt: 'What is tea?', workload: 'ask', tier }, { approve: async () => true });
+    expect(result.status).toBe('completed');
+  }
+  await runInference(f.config, inferenceSchema.parse({ model: 'auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'What is tea?' }] }] }), { approve: async () => true });
+  f.config.routingMode = 'hosted';
+  f.config.router.endpoint = new URL('/jev', f.config.models.capable.baseUrl).href;
+  f.config.policy.budget.requestUsd = 1; f.config.policy.budget.dailyUsd = 1;
+  const attempts: unknown[] = [];
+  const routed = await runHost(f.config, { cwd: f.cwd, prompt: 'What is tea?' }, {
+    approve: async () => true, onEvent: event => { if (event.type === 'attempt_start') attempts.push(event.effort); },
+  });
+  expect(routed).toMatchObject({ status: 'completed', capability: 'ask.normal' });
+  expect(attempts).toEqual(['medium']);
+  expect(efforts).toEqual(['medium', 'low', 'medium', 'high', 0, 'medium', 'medium']);
 });
 
 it('enables only the reasoning tiers whose own live check passes', async () => {

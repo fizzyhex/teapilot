@@ -14,7 +14,7 @@ const endpoint = z.string().url().refine(value => {
   const url = new URL(value);
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
 }, 'Use an HTTP(S) endpoint without embedded credentials, query, or fragment');
-export const reasoningLevels = ['off', 'low', 'medium', 'xhigh'] as const;
+export const reasoningLevels = ['off', 'low', 'medium', 'high', 'xhigh'] as const;
 export type ReasoningLevel = typeof reasoningLevels[number];
 const effort = z.enum(reasoningLevels);
 // How a model's server is asked for each reasoning level. It describes the wire
@@ -25,7 +25,7 @@ const effort = z.enum(reasoningLevels);
 //                         chat template decides thinking (e.g. enable_thinking: false)
 const templateValue = z.union([z.string(), z.number(), z.boolean()]);
 const reasoningSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('reasoning_effort'), values: z.object({ off: z.string().min(1), low: z.string().min(1), medium: z.string().min(1), xhigh: z.string().min(1) }).partial().strict() }).strict(),
+  z.object({ type: z.literal('reasoning_effort'), values: z.object(Object.fromEntries(reasoningLevels.map(level => [level, z.string().min(1)])) as Record<ReasoningLevel, z.ZodString>).partial().strict() }).strict(),
   z.object({ type: z.literal('chat_template_kwargs'), values: z.object(Object.fromEntries(reasoningLevels.map(level => [level, z.record(z.string().regex(/^[a-z_][a-z0-9_]*$/i), templateValue)])) as Record<ReasoningLevel, z.ZodRecord<z.ZodString, typeof templateValue>>).partial().strict() }).strict(),
 ]);
 export type ReasoningProtocol = z.infer<typeof reasoningSchema>;
@@ -163,10 +163,30 @@ function legacyCloudEnabled(raw: Record<string, unknown>, env: NodeJS.ProcessEnv
 }
 /** The reasoning request older Ollama configurations sent, keyed then by provider. */
 export const ollamaReasoning: ReasoningProtocol = { type: 'reasoning_effort', values: { off: 'none', low: 'low', medium: 'medium', xhigh: 'xhigh' } };
+export const inklingModelId = 'inkling-2-mini-uncensored-q5km';
+export const isInkling = (model: Pick<ModelConfig, 'id' | 'provider'>): boolean => model.provider === 'llamacpp' && model.id === inklingModelId;
+export const inklingReasoning = {
+  type: 'chat_template_kwargs',
+  values: {
+    off: { reasoning_effort: 0 }, low: { reasoning_effort: 'low' }, medium: { reasoning_effort: 'medium' },
+    high: { reasoning_effort: 'high' }, xhigh: { reasoning_effort: 'xhigh' },
+  },
+} satisfies ReasoningProtocol;
 // Configurations saved before models declared a reasoning protocol: Ollama models
 // keep exactly the payload they sent, and other endpoints keep sending none.
 function withReasoningProtocol(models: CanonicalModels): CanonicalModels {
-  for (const model of Object.values(models)) if (!model.reasoning && model.provider === 'ollama') model.reasoning = structuredClone(ollamaReasoning);
+  for (const model of Object.values(models)) {
+    if (!model.reasoning && model.provider === 'ollama') model.reasoning = structuredClone(ollamaReasoning);
+    if (isInkling(model) && model.reasoning?.type === 'chat_template_kwargs' && model.reasoning.values.off?.reasoning_effort === 'none') {
+      // The server dropped "none" and the old off probe actually ran at high (0.9).
+      model.reasoning.values.off = { ...model.reasoning.values.off, ...inklingReasoning.values.off };
+      if (!model.reasoning.values.high) {
+        model.reasoning.values.high = { ...inklingReasoning.values.high };
+        if (model.reasoningEfforts.includes('xhigh')) model.reasoningEfforts.push('high');
+      }
+      if (model.sampling?.off) model.sampling.high ??= { ...model.sampling.off };
+    }
+  }
   return models;
 }
 function canonicalize(raw: unknown, env: NodeJS.ProcessEnv): { models: CanonicalModels; warnings: string[] } {

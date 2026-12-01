@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { commandDefinitions, commandText, promptSetup, setupCommands, withoutUserInstall } from '../src/discord/commands.js';
+import { commandDefinitions, commandText, discordCommands, promptSetup, setupCommands, withoutUserInstall } from '../src/discord/commands.js';
 import { grantView } from '../src/discord/grants-panel.js';
 import { permissions } from '../src/execution/grants.js';
 
@@ -63,6 +63,16 @@ it('maps /prompt mode and reasoning to a starting mode and tier', () => {
   expect(promptSetup('nonsense', 'nonsense')).toEqual({});
   expect(setupCommands({ mode: 'code', tier: 'deep' })).toEqual(['/mode code', '/tier deep']);
   expect(setupCommands({})).toEqual([]);
+});
+
+it('offers explicit low, medium and high choices for Inkling', () => {
+  const prompt = discordCommands(true).find(command => command.name === 'prompt');
+  expect(prompt).toMatchObject({ options: expect.arrayContaining([{ type: 3, name: 'reasoning', required: false,
+    description: expect.any(String), choices: ['low', 'medium', 'high'].map(value => ({ name: value, value })) }]) });
+  expect(promptSetup(null, 'low', true)).toEqual({ tier: 'reasoning' });
+  expect(promptSetup(null, 'medium', true)).toEqual({ tier: 'normal' });
+  expect(promptSetup(null, 'high', true)).toEqual({ tier: 'deep' });
+  expect(promptSetup(null, 'off', true)).toEqual({});
 });
 
 it('offers /convo, /workspace and /new in place of /clear, and /collab as join, leave and fork', () => {

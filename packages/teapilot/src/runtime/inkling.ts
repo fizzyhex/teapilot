@@ -9,7 +9,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream } from 'node:stream/web';
 import { setTimeout as delay } from 'node:timers/promises';
-import { exists } from '../config.js';
+import { exists, inklingModelId as modelId, inklingReasoning } from '../config.js';
 import { assessNvidia, detectNvidia, runProcess, type NvidiaGpu } from './nvidia.js';
 import { command } from './process.js';
 import { RuntimeError, type RuntimeContext, type RuntimeDriver } from './types.js';
@@ -32,7 +32,6 @@ const projector = {
   name: 'mmproj-Inkling-2-Mini-Uncensored-BF16.gguf', bytes: 641806496,
   sha256: '887d47ddd19cc6582b681a9bf5b80734e2453dd02f705b58f27481274df3cb87',
 };
-const modelId = 'inkling-2-mini-uncensored-q5km';
 const contextTokens = 131072;
 const port = 5311;
 const host = '127.0.0.1';
@@ -167,7 +166,7 @@ export function inklingDriver(root = join(homedir(), '.teapilot', 'runtimes', 'i
           '--host', host, '--port', String(port), '--alias', modelId, '--jinja', '-ngl', '99',
           '-c', String(contextTokens), '-np', '1', '-fa', 'on', '-ctk', 'sjkvarn4', '-ctv', 'sjkvarn4',
           '-b', '2048', '-ub', '512', '--temp', '1', '--top-p', '0.95', '--top-k', '0', '--min-p', '0',
-          '--reasoning-effort', 'none', '--cache-ram', '4096', '--spec-type', 'none', '--card-drafter', 'off',
+          '--reasoning-effort', 'medium', '--cache-ram', '4096', '--spec-type', 'none', '--card-drafter', 'off',
           '--no-ui', '--cors-origins', base,
         ];
         const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
@@ -245,11 +244,8 @@ export function inklingDriver(root = join(homedir(), '.teapilot', 'runtimes', 'i
         model: {
           id: modelId, provider: 'llamacpp', baseUrl, contextTokens, maxOutputTokens: 16384, concurrency: 1,
           vision: true, toolCalling: true, supportsDeveloperRole: false, supportsUsage: true, compatibility: false,
-          temperature: 1, sampling: { off: sample, low: sample, medium: sample, xhigh: sample },
-          reasoning: { type: 'chat_template_kwargs', values: {
-            off: { reasoning_effort: 'none' }, low: { reasoning_effort: 'low' },
-            medium: { reasoning_effort: 'medium' }, xhigh: { reasoning_effort: 'xhigh' },
-          } },
+          temperature: 1, sampling: { off: sample, low: sample, medium: sample, high: sample, xhigh: sample },
+          reasoning: structuredClone(inklingReasoning),
         },
       }];
     },

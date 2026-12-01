@@ -1,4 +1,5 @@
 import { MESSAGE_LIMIT } from 'pretty-send';
+import { reasoningLevels, type ReasoningLevel } from '../config.js';
 import { describeCompaction, describeTip, describeTool } from '../presentation.js';
 import type { HostEvent } from '../integration/events.js';
 import { interruptionDetails, type Interruption } from '../interruption.js';
@@ -77,6 +78,7 @@ export class StatusCard {
   private answer = '';
   private reasoned = 0;
   private frame = 0;
+  private effort?: ReasoningLevel;
   private outputTokensPerSecond?: number;
   private readonly started: number;
   /** Set by `summary`: the turn is over and its clock stops. */
@@ -89,6 +91,12 @@ export class StatusCard {
 
   /** Returns whether the card changed. */
   push(event: HostEvent): boolean {
+    if (event.type === 'attempt_start' && !event.junior) {
+      const effort = reasoningLevels.find(level => level === event.effort);
+      if (!effort || effort === this.effort) return false;
+      this.effort = effort;
+      return true;
+    }
     const rate = event.outputTokensPerSecond;
     if (event.type === 'usage' && event.stage === 'inference' && typeof rate === 'number' && Number.isFinite(rate) && rate >= 0) {
       if (rate === this.outputTokensPerSecond) return false;
@@ -130,9 +138,13 @@ export class StatusCard {
     return this.outputTokensPerSecond === undefined ? '' : `${prefix}${this.outputTokensPerSecond} tp/s`;
   }
 
+  private effortLabel(): string {
+    return this.effort ? ` · ${this.effort}` : '';
+  }
+
   render(): string {
     const label = this.phase === 'running' && this.running ? `⚙️ running ${escapeMarkdown(this.running.slice(0, 120))}` : phases[this.phase];
-    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} · ${elapsed(this.now() - this.started)}${this.speedLine()}`;
+    const header = `${label}${this.phase === 'stopping' ? '' : '.'.repeat(this.frame % 3 + 1)} · ${elapsed(this.now() - this.started)}${this.effortLabel()}${this.speedLine()}`;
     const last = this.steps.at(-1);
     const preview = this.phase === 'writing' && this.answer.trim() ? `-# ${escapeMarkdown(tail(this.redact(this.answer), 160))}`
       : this.phase === 'thinking' && last && 'reasoning' in last && last.reasoning.trim() ? `-# 💭 ${escapeMarkdown(tail(last.reasoning, 160))}` : undefined;
@@ -162,7 +174,7 @@ export class StatusCard {
     this.ended ??= this.now();
     this.result = result;
     const headline = result.status === 'cancelled' || result.status === 'stopped' ? `-# ${this.facts('stopped')}` : `-# Result: ${this.facts(result.status)}`;
-    return headline + this.speedLine();
+    return headline + this.effortLabel() + this.speedLine();
   }
   /** Every step, with the reasoning between them; attached as a file when too long for a message. */
   details(status: string): CardReply {

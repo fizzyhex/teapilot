@@ -1,4 +1,4 @@
-import type { Config, ModelConfig, PhysicalModel, ReasoningLevel, Tier, Workload } from '../config.js';
+import { isInkling, type Config, type ModelConfig, type PhysicalModel, type ReasoningLevel, type Tier, type Workload } from '../config.js';
 
 export type ThinkingLevel = ReasoningLevel;
 /** How each level is requested on the wire belongs to the model's reasoning protocol. */
@@ -14,22 +14,34 @@ export const executionProfiles: Record<Tier, ExecutionProfile> = {
   deep: { tier: 'deep', model: 'capable', contextTokens: 32768, maxOutputTokens: 16384, thinking: 'medium' },
 };
 /** The tier that runs a reasoning level on the capable model. */
-export const reasoningTier: Record<ThinkingLevel, Tier> = { off: 'normal', low: 'reasoning', medium: 'deep', xhigh: 'deep' };
+export const reasoningTier: Record<ThinkingLevel, Tier> = { off: 'normal', low: 'reasoning', medium: 'deep', high: 'deep', xhigh: 'deep' };
 export const escalationOrder: Tier[] = ['fast', 'normal', 'reasoning', 'deep'];
+export const inklingEffortTiers = { low: 'reasoning', medium: 'normal', high: 'deep' } as const;
+const inklingOrder: Tier[] = ['fast', inklingEffortTiers.low, inklingEffortTiers.medium, inklingEffortTiers.high];
+export const usesInkling = (config: Config): boolean => config.models.capable.enabled && isInkling(config.models.capable);
+export const tierOrder = (config: Config): Tier[] => usesInkling(config) ? inklingOrder : escalationOrder;
+
 export function profileFor(tier: Tier): ExecutionProfile { return executionProfiles[tier]; }
 /** The reasoning level a tier runs with under this configuration. */
 export function thinkingFor(config: Config, tier: Tier): ThinkingLevel {
+  if (usesInkling(config)) {
+    if (tier === inklingEffortTiers.medium) return 'medium';
+    if (tier === inklingEffortTiers.high) return 'high';
+  }
   return tier === 'deep' ? config.policy.reasoning?.deepEffort ?? profileFor(tier).thinking : profileFor(tier).thinking;
 }
 export function effectiveProfile(config: Config, tier: Tier): ExecutionProfile {
   const profile = { ...profileFor(tier), thinking: thinkingFor(config, tier) }; const model = modelFor(config, tier);
+  const order = tierOrder(config);
+  const maxOutputTokens = usesInkling(config) && (tier === 'normal' || tier === 'reasoning')
+    ? profileFor(tier === 'normal' ? 'reasoning' : 'normal').maxOutputTokens : profile.maxOutputTokens;
   // With no higher tier able to run on this model (e.g. local models without native
   // reasoning), this tier is the ceiling: use the model's configured limits in full.
-  const ceiling = !escalationOrder.slice(escalationOrder.indexOf(tier) + 1)
+  const ceiling = !order.slice(order.indexOf(tier) + 1)
     .some(next => profileFor(next).model === profile.model && profileAvailable(config, next).available);
   if (ceiling) return { ...profile, contextTokens: model.contextTokens, maxOutputTokens: model.maxOutputTokens };
   // Tiers on one model share the context its server holds anyway; a tier sets reasoning and reply length.
-  return { ...profile, contextTokens: model.contextTokens, maxOutputTokens: Math.min(profile.maxOutputTokens, model.maxOutputTokens) };
+  return { ...profile, contextTokens: model.contextTokens, maxOutputTokens: Math.min(maxOutputTokens, model.maxOutputTokens) };
 }
 export function modelFor(config: Config, tier: Tier): ModelConfig { return config.models[profileFor(tier).model]; }
 export function profileAvailable(config: Config, tier: Tier): { available: boolean; reason?: string } {

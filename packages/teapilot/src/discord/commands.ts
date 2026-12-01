@@ -1,6 +1,6 @@
-import { reasoningLevels, tierPreferences, type ReasoningLevel, type TierPreference } from '../config.js';
+import { tierPreferences, type TierPreference } from '../config.js';
 import { modes, permissions, type Mode } from '../execution/grants.js';
-import { reasoningTier } from '../routing/execution.js';
+import { inklingEffortTiers, reasoningTier } from '../routing/execution.js';
 import { skillScopes } from '../skills/store.js';
 
 type Choice = { name: string; value: string };
@@ -45,12 +45,11 @@ const choice = (name: string, description: string, values: readonly string[]): C
 /** How many files /prompt takes: `attachment1` to `attachment4`. */
 export const promptAttachments = 4;
 export const attachmentOption = (index: number) => `attachment${index + 1}`;
-// Each runs its own tier; medium picks deep, which runs xhigh only when the policy opts in.
-const promptEfforts: readonly ReasoningLevel[] = reasoningLevels.filter(level => level !== 'xhigh');
-const promptOptions: Option[] = [
+const defaultEffortTiers = { off: reasoningTier.off, low: reasoningTier.low, medium: reasoningTier.medium };
+const promptOptions = (effortTiers: Record<string, TierPreference> = defaultEffortTiers): Option[] => [
   { type: 3, name: 'prompt', description: 'What to ask teapilot', required: true },
   optional('mode', 'Session mode for this and later turns', modes),
-  optional('reasoning', 'Reasoning effort for this and later turns', promptEfforts),
+  optional('reasoning', 'Reasoning effort for this and later turns', Object.keys(effortTiers)),
   { type: 5, name: 'yolo', description: 'Approve every action this prompt asks for without asking (operators only)', required: false },
   ...Array.from({ length: promptAttachments }, (_, index): Option => ({ type: 11, name: attachmentOption(index), description: 'A file for teapilot to read', required: false })),
 ];
@@ -81,7 +80,7 @@ export const commandDefinitions: CommandDefinition[] = [
     options: [{ type: 3, name: 'message', description: 'What to ask teapilot', required: true }],
     ...everywhere,
   },
-  { name: promptCommand, description: 'Talk to teapilot with a chosen mode and reasoning', options: promptOptions, ...everywhere },
+  { name: promptCommand, description: 'Talk to teapilot with a chosen mode and reasoning', options: promptOptions(), ...everywhere },
   {
     name: collabCommand, description: 'The conversation everyone in this channel shares',
     options: [
@@ -118,6 +117,11 @@ export const commandDefinitions: CommandDefinition[] = [
   { name: 'help', description: 'Show teapilot commands' },
 ];
 
+export function discordCommands(inkling: boolean): CommandDefinition[] {
+  return inkling ? commandDefinitions.map(command => command.name === promptCommand
+    ? { ...command, options: promptOptions(inklingEffortTiers) } : command) : commandDefinitions;
+}
+
 /** Server-install only, for when Discord rejects user-install registration because the portal has it disabled. */
 export const withoutUserInstall = (definitions: CommandDefinition[]): CommandDefinition[] =>
   definitions.map(({ integration_types: _types, contexts: _contexts, ...rest }) => rest as CommandDefinition);
@@ -143,10 +147,12 @@ export function commandText(name: string, subcommandName?: string | null, argume
 /** The mode and tier /prompt asks for; either is left out when not chosen or not recognised. */
 export interface PromptSetup { mode?: Mode; tier?: TierPreference }
 
-export function promptSetup(mode?: string | null, reasoning?: string | null): PromptSetup {
+export function promptSetup(mode?: string | null, reasoning?: string | null, inkling = false): PromptSetup {
+  const efforts: Record<string, TierPreference> = inkling ? inklingEffortTiers : defaultEffortTiers;
+  const tier = reasoning && Object.hasOwn(efforts, reasoning) ? efforts[reasoning] : undefined;
   return {
     ...(modes.includes(mode as Mode) ? { mode: mode as Mode } : {}),
-    ...(promptEfforts.includes(reasoning as ReasoningLevel) ? { tier: reasoningTier[reasoning as ReasoningLevel] } : {}),
+    ...(tier ? { tier } : {}),
   };
 }
 

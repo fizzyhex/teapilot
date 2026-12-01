@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { normalizeContext, Type, type Message } from '@earendil-works/pi-ai';
 import { defaultPolicy, JevRouter, validateManifest } from 'jevrouter';
-import { tiers, type Config, type Tier } from '../config.js';
+import { isInkling, tiers, type Config, type Tier } from '../config.js';
 import { budgetedJev, guardedStream, piModel, type InferenceState } from '../inference/providers.js';
 import { callCeiling, lockState, SpendGovernor } from '../inference/budget.js';
 import { markWork } from '../teachat/busy.js';
 import { assessCandidate } from '../routing/selection.js';
-import { directTier, effectiveProfile, modelFor, profileAvailable, thinkingFor } from '../routing/execution.js';
+import { directTier, effectiveProfile, inklingEffortTiers, modelFor, profileAvailable, thinkingFor, usesInkling } from '../routing/execution.js';
 import { Telemetry } from '../telemetry/outcome.js';
 import type { HostDependencies } from '../host.js';
 import { StreamRedactor } from './events.js';
@@ -87,17 +87,20 @@ export async function runInference(config: Config, request: InferenceRequest, de
     for (let attempt = 0; attempt <= config.policy.escalation.maxEscalations; attempt++) {
       signal?.throwIfAborted();
       const routingCost = request.model === 'auto' && config.routingMode !== 'direct' ? config.router.maxCallUsd : 0;
+      const preferredInklingTier = attempt === 0 && usesInkling(config) ? inklingEffortTiers.medium : undefined;
+      const selectedTier = request.model === 'auto' ? preferredInklingTier : request.model;
       const candidates = tiers.map(tier => {
         const spec = modelFor(config, tier); const profile = effectiveProfile(config, tier);
         const size = Buffer.byteLength(JSON.stringify(inferenceContext(request, config, tier))) + 4096;
         const available = spec.enabled && !config.policy.disabledCapabilities.includes(`inference.${tier}`) && !tried.has(tier)
-          && (request.model === 'auto' || request.model === tier)
+          && (!selectedTier || selectedTier === tier)
+          && (request.model !== 'auto' || !isInkling(spec) || profile.thinking !== 'off')
           && (!request.tools.length || spec.toolCalling) && profileAvailable(config, tier).available && size <= profile.contextTokens - profile.maxOutputTokens
           && budget.permits(callCeiling(spec) + routingCost);
         return validateManifest({ id: `inference.${tier}`, name: spec.id, type: 'subagent', description: `Supply ${tier} text inference${spec.toolCalling ? ' and tool calls' : ''}; caller executes tools.`, verification: { status: 'verified', source: 'teapilot:built-in' }, permissions: ['inference'], risk: { level: 'low', categories: [] }, availability: { available }, policy: { requires_confirmation: callCeiling(spec) >= config.policy.budget.approvalThresholdUsd }, execution: { mode: 'subagent', target: 'inference' }, metadata: { model: spec.id, tier, effort: profile.thinking, context_tokens: profile.contextTokens } });
       });
       const latestText = request.messages.at(-1)?.content.filter(part => part.type === 'text').map(part => part.text).join(' ') ?? '';
-      const preferredTier = directTier('ask', request.model === 'auto' ? undefined : request.model, latestText, undefined, Boolean(request.tools.length));
+      const preferredTier = directTier('ask', selectedTier, latestText, undefined, Boolean(request.tools.length));
       let chosen = candidates.find(candidate => candidate.id === `inference.${preferredTier}` && assessCandidate(config, candidate).allowed);
       if (!chosen && request.model === 'auto') chosen = candidates.find(candidate => assessCandidate(config, candidate).allowed);
       let routeConfirmation = false;

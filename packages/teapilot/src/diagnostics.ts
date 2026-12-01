@@ -14,7 +14,7 @@ import { budgetedJev, guardedStream, piModel, type InferenceState } from './infe
 import { Telemetry } from './telemetry/outcome.js';
 import { defaultPolicy, JevRouter } from 'jevrouter';
 import { capabilities } from './routing/capabilities.js';
-import { effectiveProfile, modelFor, profileAvailable, profileFor, reasoningTier, thinkingFor, type ThinkingLevel } from './routing/execution.js';
+import { effectiveProfile, inklingEffortTiers, modelFor, profileAvailable, profileFor, reasoningTier, thinkingFor, usesInkling, type ThinkingLevel } from './routing/execution.js';
 import { managedRuntimes, runtimeHints, type Runtimes } from './runtime/index.js';
 import { configureWorkspace } from './workspace/configure.js';
 
@@ -141,11 +141,11 @@ export async function liveCheck(config: Config, tier: Tier, signal?: AbortSignal
     probeConfig.policy.limits.maxTurns = Math.min(6, config.policy.limits.maxTurns);
     // Probes send exactly what production sends for the tier: any reasoning
     // request comes from the model's protocol, never from a prompt suffix.
-    async function run(prompt: string, tools: AgentTool[] = [], probeTier = tier, images?: ImageContent[]): Promise<{ text: string; ok: boolean; failure?: string; layer?: LiveFailure }> {
+    async function run(prompt: string, tools: AgentTool[] = [], probeTier = tier, images?: ImageContent[], thinking = thinkingFor(probeConfig, probeTier)): Promise<{ text: string; ok: boolean; failure?: string; layer?: LiveFailure }> {
       const state: InferenceState = { turns: 0 };
       const agent = new Agent({
-        initialState: { model: piModel(modelFor(probeConfig, probeTier), effectiveProfile(probeConfig, probeTier)), systemPrompt: 'Follow the diagnostic task exactly. Use only the provided tools. Do not use markdown in the final answer. Align with the user\'s typing style and tone - leaning towards informal lowercase responses', tools, thinkingLevel: thinkingFor(probeConfig, probeTier) },
-        streamFn: guardedStream(probeConfig, probeTier, budget, telemetry, state), toolExecution: 'sequential',
+        initialState: { model: piModel(modelFor(probeConfig, probeTier), effectiveProfile(probeConfig, probeTier)), systemPrompt: 'Follow the diagnostic task exactly. Use only the provided tools. Do not use markdown in the final answer. Align with the user\'s typing style and tone - leaning towards informal lowercase responses', tools, thinkingLevel: thinking },
+        streamFn: guardedStream(probeConfig, probeTier, budget, telemetry, state, { thinking }), toolExecution: 'sequential',
       });
       const abort = () => agent.abort();
       const timer = setTimeout(abort, config.policy.limits.attemptTimeoutMs);
@@ -179,19 +179,17 @@ export async function liveCheck(config: Config, tier: Tier, signal?: AbortSignal
     if (report.ask && candidates.length) {
       report.reasoning = [];
       const model = modelFor(probeConfig, tier);
-      const verified = model.reasoningEfforts; const deepEffort = probeConfig.policy.reasoning;
+      const verified = model.reasoningEfforts;
       for (const level of candidates) {
-        const levelTier = reasoningTier[level];
+        const levelTier = level === 'medium' && usesInkling(probeConfig) ? inklingEffortTiers.medium : reasoningTier[level];
         // The candidate counts as enabled during its own probe, so its tier gets its own limits.
         model.reasoningEfforts = [...new Set([...verified, level])];
-        // Deep runs medium or xhigh; its probe asks for the level being checked.
-        if (level === 'medium' || level === 'xhigh') probeConfig.policy.reasoning = { deepEffort: level };
         progress(`Checking ${levelTier} (${level}) answers...`);
-        const result = await run('Reply with exactly TEAPILOT_OK.', [], levelTier);
+        const result = await run('Reply with exactly TEAPILOT_OK.', [], levelTier, undefined, level);
         if (result.ok && result.text.includes('TEAPILOT_OK')) report.reasoning.push(level);
         else progress(`${levelTier[0]!.toUpperCase()}${levelTier.slice(1)} check failed: ${result.failure ?? 'reply did not contain TEAPILOT_OK'}. ${level} reasoning stays unavailable.`);
       }
-      model.reasoningEfforts = verified; probeConfig.policy.reasoning = deepEffort;
+      model.reasoningEfforts = verified;
     }
     if (report.ask && modelFor(config, tier).toolCalling) {
       progress('Checking tool calls and continuation...');

@@ -2,9 +2,9 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parse } from 'dotenv';
 import { during } from '../activity.js';
-import { loadConfig, modelsSchema, physicalModels, policySchema, tiers, type Config, type PhysicalModel, type Tier } from '../config.js';
+import { loadConfig, modelsSchema, physicalModels, policySchema, reasoningLevels, tiers, type Config, type PhysicalModel, type Tier } from '../config.js';
 import { endpointHint, liveCheck, modelStatus, type LiveReport } from '../diagnostics.js';
-import { effectiveProfile, profileAvailable, profileFor, reasoningTier, type ThinkingLevel } from '../routing/execution.js';
+import { effectiveProfile, profileAvailable, profileFor, type ThinkingLevel } from '../routing/execution.js';
 import { saveConfiguration } from './index.js';
 import { endpointLabel, type Endpoint, type ProvisionedModel, type RuntimeDriver, type Runtimes } from '../runtime/index.js';
 import type { SetupUI } from './terminal.js';
@@ -156,7 +156,7 @@ export async function checkModels(config: Config, roles: PhysicalModel[], ui: Se
 /** Reasoning levels the model's protocol can request, still to be verified. */
 export function candidates(config: Config, role: PhysicalModel): ThinkingLevel[] {
   const values = config.models[role].reasoning?.values ?? {};
-  return (['low', 'medium', 'xhigh'] as const).filter(level => values[level] !== undefined);
+  return reasoningLevels.filter(level => level !== 'off' && values[level] !== undefined);
 }
 
 /**
@@ -178,7 +178,8 @@ export function applyReports(config: Config, roles: PhysicalModel[], reports: Ma
 }
 
 function reasoningLine(report: LiveReport | undefined): string {
-  return (['low', 'medium', 'xhigh'] as const).map(level => `${reasoningTier[level]} ${level} ${report?.reasoning?.includes(level) ? 'Passed' : 'unavailable'}`).join(' · ');
+  return reasoningLevels.filter(level => level !== 'off' && (level !== 'high' || report?.reasoning?.includes(level)))
+    .map(level => `${level} ${report?.reasoning?.includes(level) ? 'Passed' : 'unavailable'}`).join(' · ');
 }
 
 export function checksLine(report: LiveReport | undefined): string {

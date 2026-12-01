@@ -59,6 +59,16 @@ it('shows a quiet stop and keeps forensic details, including no-step requests', 
   expect(card.details('cancelled').text).toContain('accounted $0.000181\nrequest full-request-id\nedited `file.md` (2 KB)\nchecks: not run after latest recorded edit');
 });
 
+it('shows the current attempt’s effort as one word', () => {
+  const card = new StatusCard(text => text, { now: () => 0 });
+  expect(card.push({ type: 'attempt_start', effort: 'medium' })).toBe(true);
+  expect(card.push({ type: 'attempt_start', effort: 'low', junior: 'junior-1' })).toBe(false);
+  expect(card.render()).toBe('🫖 thinking. · 0s · medium');
+  expect(card.push({ type: 'attempt_start', effort: 'high' })).toBe(true);
+  expect(card.render()).toBe('🫖 thinking. · 0s · high');
+  expect(card.summary({ status: 'completed', spentUsd: 0 })).toBe('-# Result: completed · 0 steps · 0s · high');
+});
+
 it('keeps cost, full request id and edit details when the log becomes an attachment', () => {
   const card = new StatusCard(text => text.replaceAll('secret', '[REDACTED]'), { now: () => 0 });
   card.reason('x'.repeat(3000));

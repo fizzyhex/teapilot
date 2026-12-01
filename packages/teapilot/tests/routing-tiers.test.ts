@@ -20,7 +20,7 @@ it('defines the four profiles from two physical models', async () => {
     reasoning: expect.objectContaining({ model: 'capable', thinking: 'low', contextTokens: 24576, maxOutputTokens: 8192 }),
     deep: expect.objectContaining({ model: 'capable', thinking: 'medium', contextTokens: 32768, maxOutputTokens: 16384 }),
   });
-  expect(reasoningTier).toEqual({ off: 'normal', low: 'reasoning', medium: 'deep', xhigh: 'deep' });
+  expect(reasoningTier).toEqual({ off: 'normal', low: 'reasoning', medium: 'deep', high: 'deep', xhigh: 'deep' });
   const f = await fixture(); cleanups.push(f.cleanup);
   f.config.models.capable.reasoningEfforts = ['off', 'low'];
   expect(profileAvailable(f.config, 'reasoning').available).toBe(true);
