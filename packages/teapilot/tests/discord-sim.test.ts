@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { closePage, pageTools } from '../src/agents/page.js';
 import { canvasLibrary } from '../src/discord/images.js';
 import { HistoryStore } from '../src/discord/history-store.js';
 import { ExecutionPolicy } from '../src/execution/policy.js';
+import { gitBash } from '../src/execution/shell.js';
 import { findAgentBrowser } from '../src/web/agent-browser.js';
 import { WorkspaceStore } from '../src/workspace/store.js';
 import { viewSourcePrefix } from '../src/discord/render.js';
@@ -491,6 +492,57 @@ it('runs teapilot discord start against the simulator: a model builds an app, pe
   await vi.waitFor(() => expect(world.logs).toContain('Loaded 1 discord.play app(s); each one starts again at the next click.'));
   expect(await world.click('op', app.id, 'add')).toContain('Count 2');
 }, 60_000);
+
+it.skipIf(!gitBash())('backgrounds an approved running shell from Discord and updates its card after the turn ends', async () => {
+  const f = await fixture(); cleanups.push(f.cleanup);
+  await mkdir(join(f.cwd, '.git'));
+  f.config.policy.limits.requestTimeoutMs = 30_000;
+  f.config.policy.limits.attemptTimeoutMs = 30_000;
+  f.config.policy.limits.commandTimeoutSeconds = 30;
+  const server = await mockServer((body, request, response) => {
+    if (request.url === '/jev') return jev(response, 'coder.normal');
+    if (request.url?.endsWith('/models')) { response.end('{}'); return; }
+    if (body.messages.some((message: { role: string }) => message.role === 'tool')) return completion(response, { text: 'The shell is running in the background.' });
+    return completion(response, { tool: { name: 'bash', arguments: { command: 'printf fixture-jev-secret; sleep 60', purpose: 'start a long build' } } });
+  });
+  cleanups.push(server.close);
+  f.config.router.endpoint = `${server.url}/jev`;
+  for (const model of [f.config.models.fast, f.config.models.capable]) model.baseUrl = `${server.url}/v1`;
+  const world = new World();
+  const controller = new AbortController();
+  const settings = { token: 'simulated-discord-token', allowedUserIds: [people.op.id], channelIds: [channelId], root: f.cwd, startMode: 'ask' as const };
+  const done = serveDiscord({ config: f.config, settings, log: world.log, signal: controller.signal, connect: world.connect, teachat: false });
+  cleanups.push(async () => { controller.abort(); await done; });
+  await vi.waitFor(() => expect(world.connected).toBe(true));
+
+  world.say('op', '/mode code');
+  const wait = { timeout: 10_000 };
+  for (let i = 0; i < 2; i++) {
+    const pending = await vi.waitFor(() => {
+      const card = world.pendingApproval();
+      expect(card).toBeDefined();
+      return card!;
+    }, wait);
+    await world.click('op', pending.id, 'approve');
+    if (!i) world.say('op', 'Run my long build and continue working.');
+  }
+  const turn = await vi.waitFor(() => {
+    const card = world.messages.find(message => message.components.some(row => row.components.some(control => control.custom_id === 'teapilot-card:background')));
+    expect(card).toBeDefined();
+    return card!;
+  }, wait);
+  expect(await world.click('op', turn.id, 'background')).toContain('the shell is running in the background.');
+  await vi.waitFor(() => expect(world.screen('dm-op')).toContain('Result: completed'), wait);
+  const job = world.messages.find(message => message.embeds.some(embed => embed.title === 'running in the background'))!;
+  expect(job.embeds[0]!.description).toContain('REDACTED');
+  expect(await world.click('stranger', job.id, 'output')).toContain('only the person who started');
+  expect(await world.slash('op', '/tasks')).toContain('running');
+  expect(await world.click('op', job.id, 'output')).toContain('[REDACTED]');
+  expect(await world.click('op', job.id, 'stop')).toContain('stopping the shell command');
+  await vi.waitFor(() => expect(world.find(job.id).embeds[0]?.title).toBe('shell command stopped'), wait);
+  expect(world.find(job.id).components[0]!.components.map(control => control.label)).toEqual(['View output']);
+  expect(world.logs.filter(line => line.startsWith('⚠'))).toEqual([]);
+}, 45_000);
 
 function discord(args: string[], env: NodeJS.ProcessEnv = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((done, reject) => {

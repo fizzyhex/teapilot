@@ -37,6 +37,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Asked when the command connects to a host that is neither allowed nor denied; true lets it through. */
   network(host: string): Promise<boolean>;
+  /** Called once the command has started, after any wait for the sandbox. */
+  start?(): void;
   /** Receives all of the output as it arrives, before any of it is left out. */
   tee?(text: string): void;
   /** Extra environment for this command, such as who git commits as. */
@@ -246,6 +248,7 @@ export class SrtSandbox implements WorkspaceSandbox {
   }
 
   private async execute(folder: string, command: string, options: RunOptions): Promise<RunResult> {
+    options.signal?.throwIfAborted();
     const { SandboxManager } = await import('@anthropic-ai/sandbox-runtime');
     await this.session(folder);
     const temporary = join(folder, '.tmp');
@@ -284,6 +287,7 @@ export class SrtSandbox implements WorkspaceSandbox {
     try {
       return await new Promise<RunResult>(resolve => {
         const child = spawn(argv[0]!, argv.slice(1), { cwd: folder, env, windowsHide: true, detached: !windows, stdio: ['ignore', 'pipe', 'pipe'] });
+        child.on('spawn', () => options.start?.());
         let output = '', timedOut = false, cancelled = false, clipped = false;
         const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
         const keep = (index: number) => (chunk: Buffer) => {
@@ -305,6 +309,7 @@ export class SrtSandbox implements WorkspaceSandbox {
         let timer = setTimeout(expire, options.timeoutSeconds * 1000);
         const abort = () => { cancelled = true; kill(); };
         options.signal?.addEventListener('abort', abort, { once: true });
+        if (options.signal?.aborted) abort();
         const finish = (exitCode: number | null) => {
           clearTimeout(timer);
           options.signal?.removeEventListener('abort', abort);

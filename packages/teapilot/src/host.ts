@@ -36,6 +36,7 @@ import type { SkillPreferences } from './skills/settings.js';
 import type { SkillCatalog } from './workspace/skills.js';
 
 export interface HostRequest { prompt: string; cwd: string; workload?: Workload; web?: boolean; correction?: string; signal?: AbortSignal; history?: ConversationTurn[]; context?: TextContext[]; mode?: Mode; conversational?: boolean; authorization?: SessionGrants; access?: AccessAdmin; play?: PlayContext; workspace?: ConversationWorkspace; tier?: TierPreference; relatedTier?: Tier; sessionId?: string; taskId?: string;
+  shellTurn?: import('./execution/jobs.js').ShellTurn;
   /** A side question (/btw): it sees the conversation but only reads, and its turn is not kept. */
   side?: boolean;
   /** The session's scratchpad folder, from the surface that owns the session. */
@@ -483,7 +484,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
         } : undefined,
         unresolvedChecks: previous?.unresolvedChecks, searchUnavailable: searchDisabled, webController: web, scratch: request.scratch, browserKey, attempt: attempts - 1, requestText: currentPrompt,
         // Each attempt fits earlier turns, with their steps, to its own model's context.
-        history: request.history, onEvent: dependencies.onEvent, onActivity: dependencies.onActivity, onReasoning: dependencies.onReasoning, beforeMutation: dependencies.beforeMutation,
+        history: request.history, onEvent: dependencies.onEvent, onActivity: dependencies.onActivity, onReasoning: dependencies.onReasoning, beforeMutation: dependencies.beforeMutation, shellTurn: request.shellTurn,
         // One question at a time: a background junior and its instructor can both need an answer.
         approve: async approval => {
           const turn = asking.then(() => dependencies.approve(approval));

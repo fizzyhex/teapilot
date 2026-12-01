@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { browseGone, browseModal, browseModalPrefix, browsePrefix, browseRows, browseSubmit, type BrowseAction, type BrowseSession, type WorkspaceBrowser } from '../../src/discord/browse.js';
 import type { CardButton, CardControls, DiscordTransport } from '../../src/discord/bridge.js';
+import { shellCardPayload, shellCardPrefix, type ShellCard } from '../../src/discord/shell-card.js';
 import type { connect, GatewayHandlers } from '../../src/discord/gateway.js';
 import { grantPrefix, grantsGone, grantView, type GrantPanel } from '../../src/discord/grants-panel.js';
 import type { Permission } from '../../src/execution/grants.js';
@@ -114,6 +115,7 @@ export class World {
   private counters = { message: 0, thread: 0, approval: 0, browse: 0, attachment: 0 };
   /** Status cards by message id, as the gateway keeps them; a restart forgets them. */
   private cards = new Map<string, CardControls['press']>();
+  private shellCards = new Map<string, ShellCard['press']>();
   private queueNotices = new Map<string, (userId: string) => string | undefined>();
   private cardResenders = new Map<string, () => Message>();
   /** Plans by the id of their last message, as the gateway keeps them; a restart forgets them. */
@@ -190,6 +192,7 @@ export class World {
       close: async () => {
         this.handlers = undefined;
         this.cards.clear();
+        this.shellCards.clear();
         this.cardResenders.clear();
         this.plans.clear();
         this.browsing.clear();
@@ -284,6 +287,13 @@ export class World {
       sendFiles: async (text, files) => this.post(channel, bot.name, { content: text, files }, undefined, reply()).id,
       answer: async message => this.post(channel, bot.name, answerPayload(message), undefined, reply()).id,
       edit: async (id, text) => this.update(this.find(id), { content: text }),
+      shellJob: async (card, id) => {
+        const payload = shellCardPayload(card);
+        const message = id ? this.find(id) : this.post(channel, bot.name, { ...payload, flags: 1 << 12 });
+        if (id) this.update(message, payload);
+        this.shellCards.set(message.id, card.press);
+        return message.id;
+      },
       queueNotice: async (text, press) => {
         const message = this.post(channel, bot.name, { content: text, components: [{ type: 1, components: [
           { type: 2, style: 2, label: 'Steer', custom_id: 'teapilot-queue:steer' },
@@ -304,6 +314,7 @@ export class World {
       card: async (text, controls, id) => {
         const payload = { content: text, components: [{ type: 1, components: [
           ...(controls.stop ? [{ type: 2, style: 2, label: 'Stop', custom_id: 'teapilot-card:stop' }] : []),
+          ...(controls.background ? [{ type: 2, style: 1, label: 'Run in background', custom_id: 'teapilot-card:background' }] : []),
           ...(controls.preview ? [{ type: 2, style: 2, label: controls.preview === 'on' ? 'Pause Preview' : 'Preview Page', custom_id: 'teapilot-card:preview' }] : []),
           { type: 2, style: 2, label: 'Details', custom_id: 'teapilot-card:details' },
         ] }] };
@@ -455,6 +466,14 @@ export class World {
       return this.render(this.post(message.channel, bot.name, { content }, person.name));
     }
     if (custom.startsWith('teapilot-card:')) return this.pressCard(person, message, custom.slice('teapilot-card:'.length) as CardButton);
+    if (custom.startsWith(shellCardPrefix)) {
+      const press = this.shellCards.get(message.id);
+      let reply: ReturnType<ShellCard['press']>;
+      try { reply = press ? press(custom.endsWith(':stop') ? 'stop' : 'output', person.id) : { text: 'this shell job is no longer available.' }; }
+      catch { reply = { text: 'shell output is no longer available.' }; }
+      const files = reply.file ? [{ name: reply.file.name, data: Buffer.from(reply.file.content) }] : undefined;
+      return this.render(this.post(message.channel, bot.name, { content: reply.text, files }, person.name));
+    }
     if (custom.startsWith(viewSourcePrefix)) return this.pressViewSource(person, message, custom);
     if (custom.startsWith(expandPrefix)) return this.pressExpand(person, message, custom.slice(expandPrefix.length).split(':')[0]!);
     return this.interact(person, message, 'button', custom, `clicked [${this.label(control)}]`);

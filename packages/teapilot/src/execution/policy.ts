@@ -154,7 +154,11 @@ export class ExecutionPolicy {
             // Disable those for the small built-in Git inspection allowlist.
             args.command = command.replace(/^git /, 'git -c core.fsmonitor=false -c core.untrackedCache=false -c log.showSignature=false -c submodule.recurse=false --no-pager ');
           }
-          args.timeout = Math.min(typeof args.timeout === 'number' ? args.timeout : Infinity, this.config.policy.limits.commandTimeoutSeconds);
+          const managedBackground = args.run_in_background === true && Object.hasOwn(
+            (tool.parameters as { properties?: object }).properties ?? {}, 'run_in_background');
+          if (!managedBackground || typeof args.timeout === 'number') {
+            args.timeout = Math.min(typeof args.timeout === 'number' ? args.timeout : Infinity, this.config.policy.limits.commandTimeoutSeconds);
+          }
           await this.beforeMutation?.({ tool: tool.name }, signal);
         } else if (directory) {
           args.path = await this.path(String(args.path), false, true);

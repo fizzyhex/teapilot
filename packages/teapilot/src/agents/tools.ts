@@ -4,7 +4,7 @@ import { delimiter, join, relative, resolve, sep } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
 import {
   createBashTool, createEditTool, createEditToolDefinition, createFindTool, createGrepTool, createLsTool,
-  createReadTool, createWriteTool, createWriteToolDefinition, type FindOperations, type LsOperations,
+  createLocalBashOperations, createReadTool, createWriteTool, createWriteToolDefinition, type FindOperations, type LsOperations,
 } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { Type } from '@earendil-works/pi-ai';
@@ -12,6 +12,8 @@ import { imageAnimation, sniffImage } from '../discord/images.js';
 import { cleanChildEnvironment, protectedPart, within, type ExecutionPolicy } from '../execution/policy.js';
 import { IMAGE_MAX_BYTES, IMAGE_SIDE } from '../inference/context.js';
 import { gitBash } from '../execution/shell.js';
+import { jobOperations, type ShellTurn } from '../execution/jobs.js';
+import { runLimits } from '../workspace/sandbox.js';
 import { modelImage } from '../workspace/images.js';
 import { ensureRipgrep, findBlender } from '../workspace/toolchain.js';
 import { fingerprint, RequestRecovery, type ToolOutcome } from './recovery.js';
@@ -189,7 +191,7 @@ function hostShell(root: string): AgentTool | undefined {
     if (blender) clean[key] = `${clean[key] ?? ''}${delimiter}${blender}`;
     return clean;
   };
-  return createBashTool(root, { exposeSessionEnvironment: false, spawnHook: context => ({ ...context, env: env() }) });
+  return createBashTool(root, { exposeSessionEnvironment: false, operations: jobOperations(createLocalBashOperations()), spawnHook: context => ({ ...context, env: env() }) });
 }
 
 /** read, for a model that can see: a picture comes back as one, at the size a model is sent (inference/context.ts). */
@@ -236,6 +238,7 @@ export interface SessionToolOptions {
   vision?: boolean;
   /** The session's shell: on the host, the sandboxed one of a workspace root (agents/workspace.ts), or none. */
   shell?: 'host' | AgentTool;
+  shellTurn?: ShellTurn;
   /** Where teapilot keeps its own tools, such as the pinned rg. */
   stateDir: string;
   /** Hears of each write or edit in the conversation's workspace, so its list of files keeps up. */
@@ -299,7 +302,10 @@ export function sessionTools(policy: ExecutionPolicy, options: SessionToolOption
       return result;
     } finally { release?.(); }
   } } : tool;
-  const shell = options.shell === 'host' ? hostShell(root) : options.shell;
+  let shell = options.shell === 'host' ? hostShell(root) : options.shell;
+  if (shell && options.shellTurn) shell = options.shellTurn.jobs.wrap(shell, options.shellTurn, options.shell === 'host' ? undefined : {
+    foregroundSeconds: runLimits.defaultSeconds, maxSeconds: runLimits.maxSeconds,
+  });
   policy.seesPictures = Boolean(options.vision);
   return [
     options.vision ? seeingRead(root) : boundedRead(createReadTool(root, { operations: { readFile, access, detectImageMimeType: async () => null } })),

@@ -5,6 +5,7 @@ import { loadConfig, type Config } from '../config.js';
 import { usesInkling } from '../routing/execution.js';
 import { repositoryOffered, repositoryPermissions, SessionGrants } from '../execution/grants.js';
 import { runHost, type HostRequest } from '../host.js';
+import { ShellJobs } from '../execution/jobs.js';
 import { headlessTeachat, openHeadlessTeachat } from '../teachat/session.js';
 import type { SetupUI } from '../setup/terminal.js';
 import { route, routeReply } from './access.js';
@@ -93,6 +94,12 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   const skillStore = new SkillStore(stateDir, config.skills ?? { enabled: true }, skillCache(config.stateDir));
   const queue = new TurnQueue();
   const conversations = new Map<string, Conversation>();
+  const shellJobs = new Map<string, ShellJobs>();
+  const forgetShellJobs = async (key: string) => {
+    const jobs = shellJobs.get(key);
+    await jobs?.close();
+    if (shellJobs.get(key) === jobs) shellJobs.delete(key);
+  };
   const histories = HistoryStore.at(stateDir);
   /**
    * Each history's access, one object for all its conversations, so one-shots and restarts carry it on and /convo grants
@@ -182,6 +189,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     // Decided now: whoever joins after the last person left starts with a clean collab.
     if (seat === 'collab' && seats.collaborators(channelId)) return Promise.resolve();
     return enqueue(historyKey, async () => {
+      await forgetShellJobs(historyKey);
       histories.save(historyKey, []); await clearScratch(historyKey);
       seats.remember(historyKey, undefined); forgetGrants(historyKey);
       skillStore.forget(historyKey);
@@ -246,8 +254,13 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     if (existing?.active) return existing;
     // A side question reads the history's access as it is, and its own requests never outlast it.
     const authorization = key.startsWith('btw:') ? await SessionGrants.create(root, config, settings.startMode, false, grantStore.load(historyKey)) : await grantsFor(historyKey);
+    let jobs = shellJobs.get(historyKey);
+    if (!jobs && !key.startsWith('btw:')) {
+      jobs = new ShellJobs(30 * 60_000);
+      shellJobs.set(historyKey, jobs);
+    }
     const conversation = new Conversation({
-      key, transport, queue, redact, log, access, files, sandbox,
+      key, transport, queue, redact, log, access, files, sandbox, shellJobs: jobs,
       once: oneShot,
       request: { prompt: '', cwd: root, mode: setup.mode ?? settings.startMode, tier: setup.tier, authorization, signal: timeLimited ? AbortSignal.any([signal, AbortSignal.timeout(interactionLifetimeMs)]) : signal,
         // A conversation picks up where it was before a restart, or where the last one-shot in its history left off.
@@ -391,6 +404,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const setup = seats.setup(collabKey);
     seats.sit(channelId, authorId, 'solo');
     const copied = enqueue(collabKey, async () => {
+      await forgetShellJobs(soloKey);
       await closePage(files.scratch(soloKey));
       histories.save(soloKey, histories.load(collabKey));
       forgetGrants(soloKey); grantStore.save(soloKey, grantStore.load(collabKey));
@@ -403,7 +417,10 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     void enqueue(soloKey, () => copied.catch(() => undefined));
     void copied.then(() => {
       // Leaving after the copy: if this person was the last one in, the collab is cleared only now.
-      if (!seats.collaborators(channelId)) return enqueue(collabKey, async () => { histories.save(collabKey, []); await clearScratch(collabKey); seats.remember(collabKey, undefined); forgetGrants(collabKey); });
+      if (!seats.collaborators(channelId)) return enqueue(collabKey, async () => {
+        await forgetShellJobs(collabKey);
+        histories.save(collabKey, []); await clearScratch(collabKey); seats.remember(collabKey, undefined); forgetGrants(collabKey);
+      });
     }).catch(failed('Forking'));
     await command.respond('Forked the collab: you have your own copy of its conversation and workspace, and /prompt and /reply go to it. The collab carries on for everyone else.');
   };
@@ -428,6 +445,11 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const seat = seats.seat(command.channelId, command.authorId);
     if (command.text.startsWith('/collab')) { await handleCollab(command, seat); return; }
     const key = seat ? historyKeyOf(command.channelId, command.authorId, seat) : target?.key || undefined;
+    if (command.text === '/tasks') {
+      const tasks = key ? shellJobs.get(key)?.list(redact) : undefined;
+      for (const part of chunk(tasks ?? 'no background commands.')) await command.respond(part);
+      return;
+    }
     if (/^\/skills(?:\s|$)/.test(command.text)) {
       try {
         const text = await skillStore.command(command.text.slice(7).trim(), { conversation: key, userId: command.authorId, operator: access.roleOf(command.authorId) === 'operator' }, signal);
@@ -473,6 +495,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     if (runningOneShots.get(key)?.active) { await command.respond('teapilot is answering here right now. Wait for it, or /stop it first.'); return; }
     /** Clears a conversation that is not running: its history and scratchpad, and with `withFiles` its workspace. */
     const clear = async (withFiles: boolean) => {
+      await shellJobs.get(key)?.clear();
       histories.save(key, []); await clearScratch(key); seats.remember(key, undefined);
       if (withFiles) { await files.clearFiles(key); files.rename(key, ''); }
       log(`${key}: ${command.authorId} ran ${command.text}`);
@@ -624,6 +647,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   presence.close();
   await browser?.close();
   play.close();
+  await Promise.allSettled([...shellJobs.values()].map(jobs => jobs.close()));
   await gateway.close();
   await skillCache(config.stateDir).close();
   await sandbox.close();

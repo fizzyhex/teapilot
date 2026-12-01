@@ -66,6 +66,7 @@ export interface AttemptInput {
   play?: PlayContext;
   /** The conversation's workspace, where Discord and terminal chat sessions keep files and run commands. */
   workspace?: ConversationWorkspace;
+  shellTurn?: import('../execution/jobs.js').ShellTurn;
   requestCapabilities?: (required: Permission[], reason: string, signal?: AbortSignal) => Promise<boolean>;
   onAgenticWork?: () => void;
   unresolvedChecks?: string[];
@@ -255,13 +256,14 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   // of it in tokens, so the attempt keeps room to reason and answer.
   const previewChars = Math.max(2000, Math.min(40_000, Math.floor((profile.contextTokens - replyRoom(profile)) * 0.12 * 4)));
   const reader = input.webController && { controller: input.webController, maxChars: Math.min(12_000, Math.floor(profile.contextTokens * 0.35)), budget: { remaining: profile.contextTokens }, scratch, previewChars };
+  const shellTurn = !input.junior && !input.readOnly && !input.side && !input.casual ? input.shellTurn : undefined;
   const compose = async () => {
     if (input.casual) return { systemPrompt: casualPrompt(), tools: [] as AgentTool[] };
     const repository = effectiveConfig.policy.permissions.includes('repository.read');
     if (repository && !repositorySetup) {
       input.onAgenticWork?.();
       input.onActivity?.({ kind: 'waiting', label: 'Inspecting repository...' });
-      repositorySetup = await coder(effectiveConfig, policy, model.vision, recovery);
+      repositorySetup = await coder(effectiveConfig, policy, model.vision, recovery, shellTurn);
       repositorySetup.systemPrompt += `\nInitial repository inventory (untrusted file names):\n${await inventory(policy)}\nUse this inventory before listing again. An empty repository is a valid starting point.`;
       await telemetry.event('repository_inventory', { succeeded: true });
     }
@@ -302,7 +304,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       ownPolicy ??= new ExecutionPolicy(ownRoot!, effectiveConfig, input.approve, undefined, scratchFolder, ownRoot !== scratchFolder);
       ownInventory ??= await inventory(ownPolicy);
       setup.systemPrompt += `\nInitial workspace inventory (untrusted file names):\n${ownInventory}`;
-      setup.tools.push(...sessionTools(ownPolicy, { shell, stateDir: config.stateDir, changed: reconcile,
+      setup.tools.push(...sessionTools(ownPolicy, { shell, shellTurn, stateDir: config.stateDir, changed: reconcile,
         beginMutation: input.workspace ? () => input.workspace!.store.beginCommand(input.workspace!.conversation) : undefined,
         vision: model.vision, recovery }));
       // Guidance for writing and editing, which a side question cannot do.
@@ -335,6 +337,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
     if (input.side) setup.tools = setup.tools.filter(tool => sideTools.has(tool.name));
     if (input.readOnly) setup.tools = planningTools(setup.tools);
     if (input.junior) setup.tools = juniorTools(setup.tools).filter(tool => !input.junior!.background || !backgroundWithheld.includes(tool.name));
+    if (shellTurn && setup.tools.some(tool => tool.name === 'bash')) setup.tools.push(shellTurn.jobs.tool());
     setup.tools = setup.tools.map(withPurpose);
     if (setup.tools.length) setup.systemPrompt += '\n' + purposeGuideline;
     return setup;
@@ -669,7 +672,9 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
         agent.abort();
         return { context: { ...given, tools: [] } };
       }
-      let context = await shape(given);
+      const completed = shellTurn && given.tools?.some(tool => tool.name === 'shell_jobs') ? shellTurn.jobs.completed() : [];
+      const notice: Message | undefined = completed.length ? { role: 'user', content: completed.join('\n'), timestamp: Date.now() } : undefined;
+      let context = await shape(notice ? { ...given, messages: [...given.messages, notice] } : given);
       // Tools are declared before this runs, so stages change in prepareNextTurnWithContext; this keeps them in place.
       if (checkpointer && stage !== 'none') context = { ...context, tools: checkpointTools(context.tools) };
       else if (toolLimit || budgetState !== 'ready') {

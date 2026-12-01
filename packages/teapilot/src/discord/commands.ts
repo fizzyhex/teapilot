@@ -114,6 +114,7 @@ export const commandDefinitions: CommandDefinition[] = [
   ], ...everywhere },
   { name: 'new', description: 'Clear the conversation and the workspace', ...everywhere },
   { name: 'stop', description: 'Cancel the running turn', ...everywhere },
+  { name: 'tasks', description: 'See background shell commands in this conversation', ...everywhere },
   { name: 'help', description: 'Show teapilot commands' },
 ];
 

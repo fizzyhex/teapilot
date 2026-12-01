@@ -21,6 +21,7 @@ import type { CheckpointDecision } from '../agents/checkpoint.js';
 import { checkpointDetailsText, checkpointModal, checkpointWaitMs, checkpointModalPrefix, checkpointPrefix, checkpointRow, checkpointSession, pausedCheckpoint, type CheckpointAsk } from './checkpoint.js';
 import { browserMenu } from './commands.js';
 import { pagePreviewName } from './page-preview.js';
+import { shellCardPayload, shellCardPrefix, type ShellCard } from './shell-card.js';
 
 /** How far the Reply menu follows a message's replies back, and how long it may spend fetching them. */
 const replyChainDepth = 10;
@@ -237,6 +238,11 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
   // Checkpoint cards: anyone who may use teapilot here can continue, steer or stop; details are private.
   const pendingCheckpoints = new Map<string, { details: string; steering(): boolean; resolve(decision: CheckpointDecision, actor?: string): void }>();
   const cards = new Map<string, CardControls['press']>();
+  const shellCards = new Map<string, ShellCard['press']>();
+  const rememberShell = (id: string, card: ShellCard) => {
+    shellCards.set(id, card.press);
+    if (shellCards.size > cardLimit) shellCards.delete(shellCards.keys().next().value!);
+  };
   const queued = new Map<string, (userId: string) => string | undefined>();
   const remember = (id: string, controls: CardControls) => {
     cards.delete(id); cards.set(id, controls.press);
@@ -255,6 +261,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
       ...(paused ? [new ButtonBuilder().setCustomId(`${cardPrefix}resume`).setLabel('Resume').setStyle(ButtonStyle.Primary)] : []),
       ...(controls.stop ? [new ButtonBuilder().setCustomId(`${cardPrefix}stop`).setLabel('Stop').setStyle(ButtonStyle.Secondary)] : []),
+      ...(controls.background ? [new ButtonBuilder().setCustomId(`${cardPrefix}background`).setLabel('Run in background').setStyle(ButtonStyle.Primary)] : []),
       ...(controls.preview ? [new ButtonBuilder().setCustomId(`${cardPrefix}preview`).setLabel(controls.preview === 'on' ? 'Pause Preview' : 'Preview Page').setStyle(ButtonStyle.Secondary)] : []),
       new ButtonBuilder().setCustomId(`${cardPrefix}details`).setLabel('Details').setStyle(ButtonStyle.Secondary))],
   });
@@ -357,6 +364,12 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       async sendFiles(text, files) { return (await channel.send({ content: text, files: attachments(files), ...reply() })).id; },
       async answer(message) { const posted = await channel.send({ ...answerPayload(message), ...reply() }); sent.set(posted.id, posted); return posted.id; },
       async edit(id, text) { const message = sent.get(id) ?? await channel.messages.fetch(id); await message.edit({ content: text, ...quiet }); },
+      async shellJob(card, id) {
+        const payload = { ...shellCardPayload(card), ...quiet };
+        const message = id ? await channel.messages.edit(id, payload) : await channel.send({ ...payload, flags: MessageFlags.SuppressNotifications });
+        rememberShell(message.id, card);
+        return message.id;
+      },
       queueNotice: queueNotice(async payload => (await channel.send({ ...payload, ...reply() })).id,
         (id, payload) => channel.messages.edit(id, editable(payload))),
       async pagePreview(frame, id, onPosted) {
@@ -462,6 +475,13 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       sendFiles: (text, files) => feed.post({ content: text, files: attachments(files), components: buttons(), ...quiet }),
       answer: message => feed.post(answerPayload(message) as CardMessage),
       edit: (id, text) => feed.revise(id, { content: text, ...quiet }),
+      async shellJob(card, id) {
+        const payload = { ...shellCardPayload(card), ...quiet };
+        if (!id) return feed.post({ ...payload, flags: MessageFlags.SuppressNotifications }, real => rememberShell(real, card));
+        await feed.revise(id, payload);
+        if (!id.startsWith('held:')) rememberShell(id, card);
+        return id;
+      },
       queueNotice: queueNotice(payload => feed.post(payload), (id, payload) => feed.revise(id, payload)),
       pagePreview: (frame, id, onPosted) => serialCard(async () => {
         const payload = previewPayload(frame);
@@ -1131,8 +1151,16 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       await interaction.reply({ content, files, flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
       return;
     }
+    if (interaction.customId === `${shellCardPrefix}output` || interaction.customId === `${shellCardPrefix}stop`) {
+      const press = shellCards.get(interaction.message.id);
+      let reply: ReturnType<ShellCard['press']>;
+      try { reply = press ? press(interaction.customId.endsWith(':stop') ? 'stop' : 'output', interaction.user.id) : { text: 'this shell job is no longer available.' }; }
+      catch { reply = { text: 'shell output is no longer available.' }; }
+      await interaction.reply({ content: reply.text, files: reply.file ? [{ attachment: Buffer.from(reply.file.content), name: reply.file.name }] : [], flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
+      return;
+    }
     if (interaction.customId.startsWith(cardPrefix)) {
-      if (!['stop', 'details', 'preview'].includes(interaction.customId.slice(cardPrefix.length))) {
+      if (!['stop', 'details', 'preview', 'background'].includes(interaction.customId.slice(cardPrefix.length))) {
         await interaction.reply({ content: 'use Apps → repost this! to bring this card back.', flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
         return;
       }

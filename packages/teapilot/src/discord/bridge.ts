@@ -22,9 +22,11 @@ import { chunk, StatusCard, throttle, viewSourcePrefix, type CardReply } from '.
 import type { Posted } from './share.js';
 import type { SkillPreferences } from '../skills/settings.js';
 import { PagePreview, type PostPagePreview, type SharedPagePreview } from './page-preview.js';
+import { ShellTurn, type ShellJobs } from '../execution/jobs.js';
+import { shellCard, type ShellCard } from './shell-card.js';
 
-export type CardButton = 'stop' | 'details' | 'preview';
-export interface CardControls { stop: boolean; preview?: 'off' | 'on'; press(button: CardButton, userId: string): CardReply }
+export type CardButton = 'stop' | 'details' | 'preview' | 'background';
+export interface CardControls { stop: boolean; background?: boolean; preview?: 'off' | 'on'; press(button: CardButton, userId: string): CardReply }
 type QueueNotice = (text: string, press: (userId: string) => string | undefined) => Promise<(text: string) => Promise<void>>;
 
 /** Everything the bridge needs from Discord for one conversation (a DM or a thread). */
@@ -33,6 +35,7 @@ export interface DiscordTransport {
   edit(messageId: string, text: string): Promise<void>;
   /** Posts a turn's status card, or with `id` replaces it. Each press is answered privately with `press`'s reply. */
   card(text: string, controls: CardControls, id?: string): Promise<string>;
+  shellJob?(card: ShellCard, id?: string): Promise<string>;
   queueNotice?: QueueNotice;
   pagePreview?: PostPagePreview;
   /** Post approve/deny buttons. Operators may answer; with `users`, so may whitelisted users. Resolves false when `signal` aborts first. */
@@ -112,6 +115,7 @@ export interface ConversationOptions {
   files?: WorkspaceStore;
   /** Runs commands in those workspaces. */
   sandbox?: WorkspaceSandbox;
+  shellJobs?: ShellJobs;
   /** How long a turn's status card waits for routing to say it is not conversational; 4 seconds by default. */
   cardDelayMs?: number;
   /** The pause before each line of a conversational reply after the first; 0.5–2 seconds by default. */
@@ -170,7 +174,7 @@ export class Conversation {
       void this.options.skills.command(trimmed.slice(7).trim(), options.sender).then(text => this.say(text, true), error => this.say(error instanceof Error ? error.message : String(error), true));
       return;
     }
-    if (command === '/help') void this.say(discordHelp, true);
+    if (command === '/help') void this.say(discordHelp + (this.options.shellJobs ? '\n`/tasks` - see background shell commands here' : ''), true);
     if (this.waiting) { const waiting = this.waiting; this.waiting = undefined; this.speaker = options.sender; this.speakerName = options.senderName; this.yolo = options.yolo === true; this.quiet = options.quiet === true; waiting.resolve(text); }
     else {
       const message = { text, sender: options.sender, senderName: options.senderName, yolo: options.yolo, quiet: options.quiet };
@@ -280,8 +284,8 @@ export class Conversation {
   // Only operators may answer approvals, so only an operator's message can approve everything up front.
   private approve: Approve = approval => this.ask(approval, this.yolo && this.operator(this.speaker));
 
-  private async ask(approval: Approval, yolo: boolean): Promise<boolean> {
-    const signals = [AbortSignal.timeout(this.options.approvalTimeoutMs ?? 10 * 60_000), this.options.request.signal, this.turn?.signal, approval.signal].filter((value): value is AbortSignal => Boolean(value));
+  private async ask(approval: Approval, yolo: boolean, turn = this.turn?.signal): Promise<boolean> {
+    const signals = [AbortSignal.timeout(this.options.approvalTimeoutMs ?? 10 * 60_000), this.options.request.signal, turn, approval.signal].filter((value): value is AbortSignal => Boolean(value));
     const signal = AbortSignal.any(signals);
     if (signal.aborted) return false;
     if (yolo) {
@@ -295,7 +299,7 @@ export class Conversation {
       ? `**continue this run?**\n${approval.summary}${approval.details ? `\n\`\`\`\n${approval.details}\n\`\`\`` : ''}\n\nno answer in 45 seconds? this batch will continue automatically.`
       : `**Approval needed** (${approval.kind})\n${approval.summary}${approval.details ? `\n\`\`\`\n${approval.details}\n\`\`\`` : ''}`);
     const parts = chunk(text);
-    const live = this.live;
+    const live = this.turn?.signal === turn ? this.live : undefined;
     const previous = live?.card.set('approval');
     live?.refresh();
     // Show everything; the buttons go on the last part so the whole request is read first.
@@ -416,9 +420,28 @@ export class Conversation {
     let pageAct = false;
     /** The turn's status once it has ended; from then on the card no longer changes. */
     let outcome: string | undefined;
-    const controls = (stop: boolean): CardControls => ({ stop, preview: stop && pageAct && preview ? preview.enabled ? 'on' : 'off' : undefined, press: (button, userId) => {
+    const jobs = this.options.shellJobs;
+    const mayControlJob = (userId: string) => this.operator(userId) || (userId === speaker && (!access || access.roleOf(userId) !== undefined));
+    const jobPosts = new Map<string, Promise<string | undefined>>();
+    const shellTurn = !side && jobs ? new ShellTurn(jobs, job => {
+      if (!transport.shellJob) return;
+      const view = shellCard(job, mayControlJob, this.options.redact);
+      const previous = jobPosts.get(job.id);
+      const posted = previous ? previous.then(id => id ? transport.shellJob!(view, id) : undefined) : transport.shellJob(view);
+      const saved = posted.catch(error => {
+        this.options.log(`${this.options.key}: shell job card failed: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      });
+      if (job.ended !== undefined) jobPosts.delete(job.id);
+      else jobPosts.set(job.id, saved);
+    }, () => { if (!answerOnly) refresh(); }, this.options.request.signal, true) : undefined;
+    const controls = (stop: boolean): CardControls => ({ stop, background: stop && !!shellTurn?.move, preview: stop && pageAct && preview ? preview.enabled ? 'on' : 'off' : undefined, press: (button, userId) => {
       if (button === 'details') return card.details(outcome ?? 'running');
       if (outcome || this.turn !== turn || turn.signal.aborted) return { text: 'This turn is already ending.' };
+      if (button === 'background') {
+        if (!mayControlJob(userId)) return { text: 'only the person who asked, or an operator, can background this command.' };
+        return { text: shellTurn?.background() ? 'the shell is running in the background.' : 'there’s no foreground shell command.' };
+      }
       if (button === 'preview') {
         if (!preview || !pageAct) return { text: 'there’s no page preview for this turn.' };
         if (!mayPreview(userId)) return { text: 'only the person who asked, or an operator, can toggle the preview.' };
@@ -495,8 +518,9 @@ export class Conversation {
         if (typed) this.options.transport.typing();
         if (!answerOnly && card.set('thinking') === 'queued') refresh();
         if (!answerOnly && !this.options.once && !this.quiet) this.steering = steering;
-        return await this.options.run({ ...request, signal, steering: steering.queue,
-          onPageFrame: preview ? frame => preview.capture(frame) : undefined }, { approve: this.approve, onEvent: this.onEvent, onReasoning: this.onReasoning, onCheckpoint: this.checkpoint });
+        const yolo = this.yolo && this.operator(speaker);
+        return await this.options.run({ ...request, signal, steering: steering.queue, shellTurn,
+          onPageFrame: preview ? frame => preview.capture(frame) : undefined }, { approve: approval => this.ask(approval, yolo, turn.signal), onEvent: this.onEvent, onReasoning: this.onReasoning, onCheckpoint: this.checkpoint });
       }, () => { if (answerOnly) void this.say('Queued behind another task.'); else { card.set('queued'); refresh(); } });
     } catch (error) {
       const stopped = turn.signal.aborted;
@@ -562,7 +586,7 @@ export class Conversation {
       const conversation = this.options.play?.conversation ?? this.options.key;
       const request = { ...this.options.request, scratch: this.options.files?.scratch(conversation) ?? this.options.request.scratch };
       await runSession({ request, once: this.options.once, maxPromptChars: this.options.maxPromptChars, input: this.input, run: this.run,
-        approve: this.approve, log: text => void this.say(text), onEvent: this.onEvent, extension: this.options.extension, onHistory: this.options.onHistory,
+        approve: this.approve, log: text => void this.say(text), onEvent: this.onEvent, extension: this.options.extension, onHistory: this.options.onHistory, shellJobs: this.options.shellJobs,
         ...(this.options.files ? { files: storeControls(this.options.files, () => this.options.play?.conversation ?? this.options.key) } : {}) });
       if (!this.options.request.signal?.aborted && !this.options.once) await this.say('Session ended. Send a message to start a new one.');
     } catch (error) {

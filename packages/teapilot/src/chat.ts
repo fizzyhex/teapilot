@@ -163,10 +163,11 @@ export async function runSession(options: {
   workspace?: SessionWorkspace;
   /** /workspace, /convo clear and /new for a session whose files are kept by its surface rather than `workspace`. */
   files?: WorkspaceControls;
+  shellJobs?: import('./execution/jobs.js').ShellJobs;
   skills?: { preferences(): SkillPreferences; command(args: string): Promise<string> };
 }): Promise<number> {
   const extension = options.extension;
-  const help = sessionHelp + (extension?.help ? `, ${extension.help}` : '');
+  const help = sessionHelp + (options.shellJobs ? ', /tasks [output|stop <id>]' : '') + (extension?.help ? `, ${extension.help}` : '');
   let history: ConversationTurn[] = options.request.history ?? [];
   let mode: Mode = options.request.mode ?? 'chat';
   const grants = options.request.authorization;
@@ -186,6 +187,7 @@ export async function runSession(options: {
     history = []; options.onHistory?.(history); correction = undefined; relatedTier = undefined; tier = 'auto';
     taskId = randomUUID();
     await closePage(options.workspace?.scratch() ?? options.request.scratch ?? sessionId);
+    await options.shellJobs?.clear();
     await extension?.reset?.(); await files?.clearScratch();
   };
   while (!options.request.signal?.aborted) {
@@ -233,7 +235,10 @@ export async function runSession(options: {
     }
     if (prompt.startsWith('/')) {
       const [command, value, extra] = prompt.split(/\s+/);
-      if (command === '/cd') {
+      if (command === '/tasks' && options.shellJobs) {
+        const jobs = options.shellJobs;
+        options.log?.(!value ? jobs.list() : value === 'output' && extra ? jobs.output(extra) : value === 'stop' && extra ? jobs.stop(extra) : '/tasks [output|stop <id>]');
+      } else if (command === '/cd') {
         const target = prompt.slice(3).trim().replace(/^(["'])(.*)\1$/, '$2');
         let moved = !target;
         if (!grants) options.log?.('/cd needs a session with access grants.');

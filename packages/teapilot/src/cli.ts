@@ -12,6 +12,7 @@ import { doctor } from './diagnostics.js';
 import { setup } from './setup/index.js';
 import { ManagedSearch } from './setup/searxng.js';
 import { terminalUI } from './setup/terminal.js';
+import { ShellJobs, ShellTurn } from './execution/jobs.js';
 import type { Approve } from './execution/policy.js';
 import { serve } from './integration/service.js';
 import { SearchSetupError } from './search.js';
@@ -185,10 +186,13 @@ async function main(): Promise<void> {
     };
     const dependencies = { approve, onCheckpoint, onActivity: presentation.setActivity, onProgress: (message: string) => presentation.log(redact(message)), onEvent: (event: import('./integration/events.js').HostEvent) => presentation.event(event) };
     /** s steers and p pauses while a request runs: each is heard at the agent's next turn. */
-    const steerKeys = (steering: Steering) => {
+    const once = Boolean(values.once || values.json || !interactive);
+    const shellJobs = new ShellJobs(once ? 10 * 60_000 : undefined);
+    const steerKeys = (steering: Steering, shellTurn?: ShellTurn) => {
       if (!ui || values.json || !process.stdin.isTTY) return () => undefined;
       let busy = false;
       const stop = ui.keys({
+        ...(shellTurn ? { '\x02': () => { if (!busy && !shellTurn.background()) presentation.log('no foreground shell command.'); } } : {}),
         s: () => {
           if (busy) return; busy = true;
           presentation.pause();
@@ -204,23 +208,26 @@ async function main(): Promise<void> {
           presentation.log('pausing at the next checkpoint (or wrapping up where there is none).');
         },
       });
-      presentation.hint = 's steer · p pause';
+      presentation.hint = 's steer · p pause' + (shellTurn ? ' · ctrl+b background' : '');
       return () => { stop(); presentation.hint = undefined; };
     };
     const execute = async (request: HostRequest) => {
       let result;
       const steering = new Steering();
-      const stopKeys = steerKeys(steering);
+      const shellTurn = request.side ? undefined : new ShellTurn(shellJobs, job => {
+        if (!values.json) presentation.log(`shell ${job.id} · ${job.summary} · ${redact(job.command).replace(/\s+/g, ' ').slice(0, 120)}`);
+      });
+      const stopKeys = steerKeys(steering, shellTurn);
       presentation.start();
       try {
-        try { result = await runHost(config, { ...request, steering }, dependencies); }
+        try { result = await runHost(config, { ...request, steering, shellTurn }, dependencies); }
         catch (error) {
           if (!(error instanceof SearchSetupError) || !ui || values.json) throw error;
           presentation.pause();
           presentation.log(error.message);
           if (!await ui.confirm('Continue without web search? The answer will be unverified against current sources.')) throw error;
           presentation.start();
-          result = await runHost(config, { ...request, web: false, steering }, dependencies);
+          result = await runHost(config, { ...request, web: false, steering, shellTurn }, dependencies);
           result.text = `Web search was unavailable. This answer is unverified against current sources.\n\n${result.text}`;
         }
       } finally { stopKeys(); }
@@ -233,9 +240,16 @@ async function main(): Promise<void> {
       if (!values.json && !lines) presentation.log(`\nResult: ${result.status}; accounted $${result.spentUsd.toFixed(6)}; request ${result.requestId}${result.receipts.length ? `\nReceipts: ${result.receipts.join(', ')}` : ''}`);
       return result;
     };
+    const settleShell = async (wait: boolean) => {
+      const stop = () => { void shellJobs.close(); };
+      controller.signal.addEventListener('abort', stop, { once: true });
+      try {
+        if (wait && !controller.signal.aborted) await shellJobs.wait();
+        await shellJobs.close();
+      } finally { controller.signal.removeEventListener('abort', stop); }
+    };
     if (mode) {
       const authorization = await SessionGrants.create(request.cwd, config, mode, Boolean(values.web));
-      const once = Boolean(values.once || values.json || !interactive);
       if (interactive && !values.json && !values.once) presentation.log(`${mode[0]!.toUpperCase()}${mode.slice(1)} session started. Type /exit or /quit to leave.`);
       // Teachat only runs where someone can see it and press a key to stop it.
       const teachat = ui && !once ? await openTeachat(config, ui, presentation) : undefined;
@@ -247,16 +261,20 @@ async function main(): Promise<void> {
       try {
         process.exitCode = await runSession({ request: { ...request, authorization, mode }, maxPromptChars: config.policy.limits.maxPromptChars,
           input: state => ui ? ui.prompt('>', state.cwd ?? resolve(values.cwd), { ...state, routingMode: config.routingMode ?? 'hosted', idle: teachat?.composerIdle() }) : Promise.reject(Object.assign(new Error('closed'), { name: 'TerminalClosedError' })),
-           run: execute, once, approve, log: message => presentation.log(message), onEvent: dependencies.onEvent, extension: teachat, workspace,
+           run: execute, once, approve, log: message => presentation.log(redact(message)), onEvent: dependencies.onEvent, extension: teachat, workspace, shellJobs,
            skills: { preferences: () => skillStore.effective(skillCaller), command: args => skillStore.command(args, skillCaller, controller.signal) } });
        } finally {
          try { if (config.skills?.enabled !== false && !config.skills?.directory) skillStore.forget(skillSession); } catch (error) { presentation.log(error instanceof Error ? error.message : String(error)); }
+         await settleShell(once);
          await workspace.close().catch(() => undefined); await sandbox.close().catch(() => undefined);
        }
       await teachat?.close(controller.signal);
     } else {
-      const result = await execute(request);
-      process.exitCode = result.success ? 0 : 2;
+      try {
+        const result = await execute(request);
+        process.exitCode = result.success ? 0 : 2;
+        await settleShell(true);
+      } finally { await shellJobs.close(); }
     }
   } finally { await closePages(); if (skillStateDir) await skillCache(skillStateDir).close(); presentation.close(); ui?.close(); process.removeListener('SIGINT', onInterrupt); process.removeListener('SIGTERM', onInterrupt); }
 }

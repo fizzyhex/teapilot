@@ -3,6 +3,8 @@ import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { workspace } from '../src/agents/workspace.js';
+import { ShellJobs, ShellTurn } from '../src/execution/jobs.js';
 import { ensureRepository, gitEnvironment } from '../src/workspace/git.js';
 import { SrtSandbox, type RunOptions } from '../src/workspace/sandbox.js';
 import { WorkspaceStore } from '../src/workspace/store.js';
@@ -37,6 +39,26 @@ describe.skipIf(!status.available)('sandboxed workspace commands', () => {
     const result = await sandbox.run(mine, 'echo hello > out.txt && cat out.txt', offline);
     expect(result).toMatchObject({ exitCode: 0, timedOut: false });
     expect(result.output).toContain('hello');
+  }, 60_000);
+
+  it('finishes and reconciles a background workspace command after releasing the turn', async () => {
+    const conversation = 'dm:background';
+    const folder = store.folder(conversation);
+    const { shell } = await workspace({ store, conversation, sandbox }, async () => false, true);
+    const jobs = new ShellJobs();
+    const turn = new ShellTurn(jobs);
+    const managed = jobs.wrap(shell!, turn, { foregroundSeconds: 60, maxSeconds: 300 });
+    try {
+      const result = await managed.execute('call', { command: 'while [ ! -f proceed ]; do sleep 0.05; done; printf done > result.txt; cat result.txt', timeout: 30, run_in_background: true });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('running in the background') });
+      expect(() => store.beginCommand(conversation)).toThrow('already running');
+      const id = jobs.list().split(' ')[0]!;
+      await writeFile(join(folder, 'proceed'), '');
+      await jobs.wait();
+      expect(jobs.output(id)).toMatch(/\ndone$/);
+      expect(store.list(conversation).map(file => file.name)).toContain('result.txt');
+      store.beginCommand(conversation)();
+    } finally { await jobs.close(); }
   }, 60_000);
 
   it.skipIf(!tool('git'))('starts a git repository in a workspace and commits as the agent it runs for', async () => {
