@@ -24,7 +24,8 @@ it.skipIf(!gitBash())('moves a timed-out command without restarting it and keeps
     expect(response.content[0]).toMatchObject({ text: expect.stringContaining('moved to the background') });
     const id = jobs.list().split(' ')[0]!;
     expect(jobs.list()).toContain('running');
-    await jobs.wait();
+    const waited = await jobs.tool().execute('wait', { action: 'wait', id });
+    expect(waited.content[0]).toMatchObject({ text: expect.stringMatching(/\nbeforeafter$/) });
     expect(jobs.output(id)).toContain('failed (exit 7)');
     expect(jobs.output(id, 6)).toMatch(/\nafter$/);
     expect(jobs.output(id)).toMatch(/\nbeforeafter$/);
@@ -42,7 +43,10 @@ it.skipIf(!gitBash())('keeps explicitly backgrounded commands across a turn abor
   try {
     const response = await shell.execute('call', { command: 'sleep 30', run_in_background: true }, controller.signal);
     expect(response.content[0]).toMatchObject({ text: expect.stringContaining('running in the background') });
+    const id = jobs.list().split(' ')[0]!;
+    const waiting = jobs.tool().execute('wait', { action: 'wait', id }, controller.signal);
     controller.abort();
+    await expect(waiting).rejects.toThrow();
     expect(jobs.list()).toContain('running');
     expect(turn.background()).toBe(false);
   } finally { await jobs.close(); }

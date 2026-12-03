@@ -27,8 +27,9 @@ export class ShellJob {
   ended?: number;
   available = true;
   private fd?: number;
+  private readonly changes = new Set<() => void>();
 
-  constructor(readonly command: string, private readonly file: string) {}
+  constructor(readonly label: string, private readonly file: string) {}
 
   get summary(): string {
     return `${this.status}${this.reason ? ` (${this.reason})` : ''}`;
@@ -52,6 +53,7 @@ export class ShellJob {
     } catch {
       this.stop('could not save shell output');
     }
+    for (const changed of this.changes) changed();
   }
 
   output(offset?: number, limit = 8000): { text: string; from: number; to: number } {
@@ -66,6 +68,25 @@ export class ShellJob {
     } finally { closeSync(fd); }
   }
 
+  async waitForChange(seconds: number, offset?: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const ready = () => this.ended !== undefined || (offset !== undefined && this.bytes > offset);
+    if (ready()) return;
+    await new Promise<void>((resolve, reject) => {
+      const finish = () => { cleanup(); resolve(); };
+      const changed = () => { if (ready()) finish(); };
+      const abort = () => { cleanup(); reject(signal?.reason); };
+      const timer = setTimeout(finish, seconds * 1000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.changes.delete(changed);
+        signal?.removeEventListener('abort', abort);
+      };
+      this.changes.add(changed);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
+
   finish(error?: unknown, exitCode?: number | null): void {
     this.ended = Date.now();
     this.status = this.controller.signal.aborted ? 'stopped' : error ? 'failed' : 'finished';
@@ -76,6 +97,7 @@ export class ShellJob {
       else if (!this.bytes) this.append(Buffer.from(message));
     }
     if (this.fd !== undefined) { closeSync(this.fd); this.fd = undefined; }
+    for (const changed of this.changes) changed();
   }
 
   dispose(): void {
@@ -108,14 +130,20 @@ export function jobOperations(operations: BashOperations, startsInBackend = fals
 
 export function startShellJob(): void { runningShell.getStore()?.start(); }
 
-export function shellNetworkCheck(): () => boolean {
+export function shellNetworkContext(): { canAsk(): boolean; denied(host: string): void } {
   const run = runningShell.getStore();
-  return () => !run?.moved || run.backgroundNetwork;
+  return {
+    canAsk: () => !run?.moved || run.backgroundNetwork,
+    denied: host => {
+      if (run && run.job.ended === undefined) run.job.append(Buffer.from(`\n[teapilot] connection to ${host} was not approved.\n`));
+    },
+  };
 }
 
 /** The foreground command and UI listeners belong to a turn. Jobs and their logs belong to its session. */
 export class ShellTurn {
   move?: (why: Move) => boolean;
+  purpose?: string;
   constructor(readonly jobs: ShellJobs, readonly changed?: JobListener, readonly foreground?: () => void,
     readonly lifetime?: AbortSignal, readonly backgroundNetwork = false) {}
   background(): boolean { return this.move?.('manual') ?? false; }
@@ -134,7 +162,7 @@ export class ShellJobs {
 
   list(redact: (text: string) => string = text => text): string {
     return [...this.jobs.values()].reverse().map(job =>
-      `${job.id}  ${job.summary}  ${redact(job.command).replace(/\s+/g, ' ').slice(0, 100)}`).join('\n') || 'no background commands.';
+      `${job.id}  ${job.summary}  ${redact(job.label)}`).join('\n') || 'no background commands.';
   }
 
   stop(id: string): string {
@@ -158,15 +186,20 @@ export class ShellJobs {
   tool(): AgentTool {
     return {
       name: 'shell_jobs', label: 'Shell jobs',
-      description: 'List background shell jobs, read their output, or stop one. Output defaults to the tail; pass a byte offset to page from the start.',
+      description: 'List, read output, wait, or stop a background shell job. Wait for exit, or pass the last byte offset to wait for more output. Output without an offset shows the tail.',
       parameters: Type.Object({
-        action: Type.Union([Type.Literal('list'), Type.Literal('output'), Type.Literal('stop')]),
+        action: Type.Union([Type.Literal('list'), Type.Literal('output'), Type.Literal('wait'), Type.Literal('stop')]),
         id: Type.Optional(Type.String()),
         offset: Type.Optional(Type.Integer({ minimum: 0 })),
+        wait_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, description: 'Wait duration in seconds, default 10.' })),
       }),
-      execute: async (_call, params) => {
-        const { action, id, offset } = params as { action: 'list' | 'output' | 'stop'; id?: string; offset?: number };
-        return result(action === 'list' ? this.list() : !id ? 'pass the shell job id.' : action === 'stop' ? this.stop(id) : this.output(id, offset));
+      execute: async (_call, params, signal) => {
+        const { action, id, offset, wait_seconds = 10 } = params as { action: 'list' | 'output' | 'wait' | 'stop'; id?: string; offset?: number; wait_seconds?: number };
+        if (action === 'list') return result(this.list());
+        if (!id) return result('pass the shell job id.');
+        if (action === 'stop') return result(this.stop(id));
+        if (action === 'wait') await this.jobs.get(id)?.waitForChange(wait_seconds, offset, signal);
+        return result(this.output(id, offset));
       },
     };
   }
@@ -189,7 +222,7 @@ export class ShellJobs {
           return tool.execute(id, params, signal, update);
         }
         this.folder ??= mkdtempSync(join(tmpdir(), 'teapilot-shell-'));
-        const job = new ShellJob(args.command, join(this.folder, `${randomBytes(12).toString('hex')}.log`));
+        const job = new ShellJob(turn.purpose ?? 'shell command', join(this.folder, `${randomBytes(12).toString('hex')}.log`));
         this.active.add(job);
         let timer: ReturnType<typeof setTimeout> | undefined;
         let release!: (value: ReturnType<typeof result>) => void;
@@ -207,8 +240,8 @@ export class ShellJobs {
           this.jobs.set(job.id, job);
           this.trim();
           const prefix = why === 'timeout' ? `Command reached its ${seconds}s foreground timeout and moved to the background.` : 'Command running in the background.';
-          const workspace = sandbox ? ' The workspace command slot stays occupied until this job exits.' : '';
-          release(result(`${prefix} Shell job ${job.id}. Use shell_jobs to check status, read output, or stop it.${workspace}`));
+          const workspace = sandbox ? ` This job holds the workspace shell slot and can run for up to ${sandbox.maxSeconds}s total.` : '';
+          release(result(`${prefix} Shell job ${job.id}. Use shell_jobs to wait in this turn, read output, or stop it. Between user turns, output stays in the job log until the next request.${workspace}`));
           turn.changed?.(job);
           turn.foreground?.();
           return true;

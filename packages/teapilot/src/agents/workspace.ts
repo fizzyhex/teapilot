@@ -2,7 +2,7 @@ import { createBashTool, type BashOperations } from '@earendil-works/pi-coding-a
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { Type } from '@earendil-works/pi-ai';
 import { PolicyDenied, type Approve, type ExecutionPolicy } from '../execution/policy.js';
-import { jobOperations, shellNetworkCheck, startShellJob } from '../execution/jobs.js';
+import { jobOperations, shellNetworkContext, startShellJob } from '../execution/jobs.js';
 import { ensureRepository, gitAuthor, gitEnvironment } from '../workspace/git.js';
 import { runLimits, type SandboxStatus, type WorkspaceSandbox } from '../workspace/sandbox.js';
 import { readFile } from 'node:fs/promises';
@@ -57,20 +57,29 @@ function sandboxShell(context: ConversationWorkspace, status: SandboxStatus, app
   let refused: string[] = [];
   const operations: BashOperations = {
     exec: async (command, _cwd, { onData, signal, timeout }) => {
-      const canAsk = shellNetworkCheck();
+      const managedNetwork = shellNetworkContext();
+      const deniedHosts = refused;
       const decisions = new Map<string, Promise<boolean>>();
+      const deny = (host: string) => {
+        if (!deniedHosts.includes(host)) {
+          deniedHosts.push(host);
+          managedNetwork.denied(host);
+        }
+        return false;
+      };
       const network = (host: string): Promise<boolean> => {
         if (store.domains(conversation).some(pattern => covers(pattern, host))) return Promise.resolve(true);
         const family = hostFamilies.find(entry => entry.hosts.some(pattern => covers(pattern, host))) ?? { name: host, hosts: [host] };
         // One question per host and command, however often the command retries while it waits for the answer.
         let decision = decisions.get(family.name);
         if (!decision) {
-          if (!canAsk()) {
-            if (!refused.includes(family.name)) refused.push(family.name);
-            return Promise.resolve(false);
-          }
+          if (!managedNetwork.canAsk()) return Promise.resolve(deny(family.name));
           decision = approve({ kind: 'network', summary: `Let a command in this conversation's workspace connect to ${family.name}? Approving lets this conversation's commands reach ${family.hosts.length > 1 ? 'them' : 'it'} from now on.`, details: command, signal })
-            .then(approved => { if (approved) store.allowDomains(conversation, family.hosts); else refused.push(family.name); return approved; });
+            .then(approved => {
+              if (!approved) return deny(family.name);
+              store.allowDomains(conversation, family.hosts);
+              return true;
+            });
           decisions.set(family.name, decision);
         }
         return decision;

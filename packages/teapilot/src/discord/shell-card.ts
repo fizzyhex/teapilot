@@ -30,11 +30,11 @@ const clean = (text: string) => text.replace(ansi, '').replace(/[\u0000-\u0008\u
 export function shellCard(job: ShellJob, allowed: (userId: string) => boolean, redact: (text: string) => string): ShellCard {
   const elapsed = Math.max(0, Math.round(((job.ended ?? Date.now()) - job.started) / 1000));
   const duration = elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
-  const command = escapeMarkdown(clean(redact(job.command)).replace(/\s+/g, ' ').slice(0, 180));
+  const label = escapeMarkdown(clean(redact(job.label)));
   return {
     embed: {
       ...status[job.status],
-      description: [command, job.reason && `-# ${job.reason}`].filter(Boolean).join('\n') || 'shell command',
+      description: [label, job.reason && `-# ${job.reason}`].filter(Boolean).join('\n') || 'shell command',
       footer: { text: `shell · ${job.id} · ${duration}` },
     },
     running: job.status === 'running',

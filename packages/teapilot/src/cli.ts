@@ -215,7 +215,7 @@ async function main(): Promise<void> {
       let result;
       const steering = new Steering();
       const shellTurn = request.side ? undefined : new ShellTurn(shellJobs, job => {
-        if (!values.json) presentation.log(`shell ${job.id} · ${job.summary} · ${redact(job.command).replace(/\s+/g, ' ').slice(0, 120)}`);
+        if (!values.json) presentation.log(`shell ${job.id} · ${job.summary} · ${redact(job.label)}`);
       });
       const stopKeys = steerKeys(steering, shellTurn);
       presentation.start();

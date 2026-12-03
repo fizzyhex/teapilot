@@ -534,9 +534,11 @@ it.skipIf(!gitBash())('backgrounds an approved running shell from Discord and up
   expect(await world.click('op', turn.id, 'background')).toContain('the shell is running in the background.');
   await vi.waitFor(() => expect(world.screen('dm-op')).toContain('Result: completed'), wait);
   const job = world.messages.find(message => message.embeds.some(embed => embed.title === 'running in the background'))!;
-  expect(job.embeds[0]!.description).toContain('REDACTED');
+  expect(job.embeds[0]!.description).toBe('start a long build');
   expect(await world.click('stranger', job.id, 'output')).toContain('only the person who started');
-  expect(await world.slash('op', '/tasks')).toContain('running');
+  const tasks = await world.slash('op', '/tasks');
+  expect(tasks).toContain('running');
+  expect(tasks).not.toContain('printf');
   expect(await world.click('op', job.id, 'output')).toContain('[REDACTED]');
   expect(await world.click('op', job.id, 'stop')).toContain('stopping the shell command');
   await vi.waitFor(() => expect(world.find(job.id).embeds[0]?.title).toBe('shell command stopped'), wait);

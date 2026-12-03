@@ -1003,6 +1003,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
       input.onEvent?.({ type: 'message_end' });
     } else if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
       const purpose = event.type === 'tool_execution_start' ? purposeOf(event.args) : purposes.get(event.toolCallId);
+      if (shellTurn && event.toolName === 'bash') shellTurn.purpose = event.type === 'tool_execution_start' ? purpose : undefined;
       if (event.type === 'tool_execution_start') { if (purpose) purposes.set(event.toolCallId, purpose); input.onActivity?.({ kind: 'waiting', label: purpose ? `${purpose}...` : `Running ${event.toolName}...` }); }
       else purposes.delete(event.toolCallId);
       let detail: { path?: string; size?: number; command?: string; url?: string; to?: string; refused?: boolean; purpose?: string } | undefined;

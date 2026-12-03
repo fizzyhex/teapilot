@@ -41,6 +41,14 @@ describe.skipIf(!status.available)('sandboxed workspace commands', () => {
     expect(result.output).toContain('hello');
   }, 60_000);
 
+  it('runs Node scripts from the workspace and enables the sandbox proxy for Node', async () => {
+    await writeFile(join(mine, 'message.cjs'), 'module.exports = "listener ready";');
+    await writeFile(join(mine, 'listener.js'), 'console.log(require("./message.cjs")); console.log(process.env.NODE_USE_ENV_PROXY);');
+    const result = await sandbox.run(mine, 'node ./listener.js', offline);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.output).toMatch(/listener ready\r?\n1$/);
+  }, 60_000);
+
   it('finishes and reconciles a background workspace command after releasing the turn', async () => {
     const conversation = 'dm:background';
     const folder = store.folder(conversation);
@@ -51,9 +59,13 @@ describe.skipIf(!status.available)('sandboxed workspace commands', () => {
     try {
       const result = await managed.execute('call', { command: 'while [ ! -f proceed ]; do sleep 0.05; done; printf done > result.txt; cat result.txt', timeout: 30, run_in_background: true });
       expect(result.content[0]).toMatchObject({ text: expect.stringContaining('running in the background') });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('Between user turns, output stays in the job log until the next request.') });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('up to 300s total') });
       expect(() => store.beginCommand(conversation)).toThrow('already running');
       const id = jobs.list().split(' ')[0]!;
+      const output = jobs.tool().execute('wait', { action: 'wait', id, offset: 0 });
       await writeFile(join(folder, 'proceed'), '');
+      expect((await output).content[0]).toMatchObject({ text: expect.stringMatching(/\ndone$/) });
       await jobs.wait();
       expect(jobs.output(id)).toMatch(/\ndone$/);
       expect(store.list(conversation).map(file => file.name)).toContain('result.txt');
@@ -80,6 +92,27 @@ describe.skipIf(!status.available)('sandboxed workspace commands', () => {
     await sandbox.run(mine, `echo x > "${join(other, 'planted.txt')}"`, offline);
     expect(existsSync(join(other, 'planted.txt'))).toBe(false);
   }, 120_000);
+
+  it('routes Node fetch through the sandbox host approval', async ({ skip }) => {
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    if (major! < 24 && !(major === 22 && minor! >= 21)) skip();
+    const asked: string[] = [];
+    const conversation = 'dm:proxy-check';
+    const { shell } = await workspace({ store, conversation, sandbox }, async approval => { asked.push(approval.summary); return false; }, true);
+    const jobs = new ShellJobs();
+    const turn = new ShellTurn(jobs, undefined, undefined, undefined, true);
+    const managed = jobs.wrap(shell!, turn, { foregroundSeconds: 60, maxSeconds: 300 });
+    try {
+      await managed.execute('call', {
+        command: `node -e "fetch('https://workspace-proxy-check.invalid', { signal: AbortSignal.timeout(5000) }).catch(() => {})"`,
+        run_in_background: true,
+      });
+      const id = jobs.list().split(' ')[0]!;
+      const result = await jobs.tool().execute('wait', { action: 'wait', id });
+      expect(asked).toEqual([expect.stringContaining('workspace-proxy-check.invalid')]);
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining('connection to workspace-proxy-check.invalid was not approved') });
+    } finally { await jobs.close(); }
+  }, 60_000);
 
   it.skipIf(!tool('imagemagick'))('turns an image with ImageMagick', async () => {
     const result = await sandbox.run(mine, `${tool('imagemagick')} tree.png -flop -rotate 90 turned.png`, offline);

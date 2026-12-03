@@ -258,8 +258,11 @@ export class SrtSandbox implements WorkspaceSandbox {
       HOME: folder, TMPDIR: temporary, TMP: temporary, TEMP: temporary,
       PYTHONUSERBASE: join(folder, '.packages'), PIP_USER: '1', PIP_NO_CACHE_DIR: '1', PIP_DISABLE_PIP_VERSION_CHECK: '1', PYTHONDONTWRITEBYTECODE: '1',
       npm_config_cache: join(folder, '.cache', 'npm'), npm_config_update_notifier: 'false', MPLCONFIGDIR: join(folder, '.cache', 'matplotlib'),
+      NODE_USE_ENV_PROXY: '1',
       ...(this.pythonPath ? { PYTHONPATH: this.pythonPath } : {}),
-      ...(windows ? { USERPROFILE: folder, APPDATA: join(folder, '.appdata'), LOCALAPPDATA: join(folder, '.appdata', 'local') } : {}),
+      // Node's realpath walks restricted parent directories on Windows, even for files in the granted workspace.
+      ...(windows ? { USERPROFILE: folder, APPDATA: join(folder, '.appdata'), LOCALAPPDATA: join(folder, '.appdata', 'local'),
+        NODE_OPTIONS: '--preserve-symlinks --preserve-symlinks-main' } : {}),
       // On Windows the sandbox account does not own the workspace, which git refuses without this. Set from the
       // environment it is command scope, the only scope besides system and global that git trusts it from.
       GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*',
