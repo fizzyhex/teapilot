@@ -32,7 +32,10 @@ const projector = {
   name: 'mmproj-Inkling-2-Mini-Uncensored-BF16.gguf', bytes: 641806496,
   sha256: '887d47ddd19cc6582b681a9bf5b80734e2453dd02f705b58f27481274df3cb87',
 };
-const contextTokens = 131072;
+// Two slots share one 128K KV pool, each capped at 64K, so two agents keep their prompt caches instead of evicting
+// each other. The 24ink preset forces one slot, so its settings are passed explicitly below.
+const slots = 2;
+const contextTokens = 65536;
 const port = 5311;
 const host = '127.0.0.1';
 const base = `http://${host}:${port}`;
@@ -162,17 +165,19 @@ export function inklingDriver(root = join(homedir(), '.teapilot', 'runtimes', 'i
     try {
       if (!owned) {
         const args = [
-          '--preset', '24ink', '-m', modelPath, '--mmproj', projectorPath, '--no-mmproj-offload',
+          '-m', modelPath, '--mmproj', projectorPath, '--no-mmproj-offload',
           '--host', host, '--port', String(port), '--alias', modelId, '--jinja', '-ngl', '99',
-          '-c', String(contextTokens), '-np', '1', '-fa', 'on', '-ctk', 'sjkvarn4', '-ctv', 'sjkvarn4',
-          '-b', '2048', '-ub', '512', '--temp', '1', '--top-p', '0.95', '--top-k', '0', '--min-p', '0',
-          '--reasoning-effort', 'medium', '--cache-ram', '4096', '--spec-type', 'none', '--card-drafter', 'off',
+          '-c', String(contextTokens * slots), '-np', String(slots), '--kv-unified', '--kv-unified-per-slot', String(contextTokens),
+          '-fa', 'on', '-ctk', 'sjkvarn4', '-ctv', 'sjkvarn4',
+          '-b', '1024', '-ub', '512', '--temp', '1', '--top-p', '0.95', '--top-k', '0', '--min-p', '0',
+          '--reasoning-effort', 'medium', '--cache-ram', '4096', '--spec-type', 'none',
           '--no-ui', '--cors-origins', base,
         ];
         const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
           !/KEY|TOKEN|SECRET|PASSWORD/i.test(name) && !/^(TEAPILOT|JEV|LLAMA|GGML)_/i.test(name)));
         child = spawn(executable, args, {
-          cwd: root, env: { ...env, CUDA_DEVICE_ORDER: 'PCI_BUS_ID', CUDA_VISIBLE_DEVICES: String(gpu.index) },
+          // LLAMA_DEEPCTX_LADDER is the one setting the 24ink preset sets through the environment.
+          cwd: root, env: { ...env, CUDA_DEVICE_ORDER: 'PCI_BUS_ID', CUDA_VISIBLE_DEVICES: String(gpu.index), LLAMA_DEEPCTX_LADDER: '1' },
           detached: true, windowsHide: true, stdio: ['ignore', log.fd, log.fd],
         });
         const running = child;
@@ -208,7 +213,7 @@ export function inklingDriver(root = join(homedir(), '.teapilot', 'runtimes', 'i
     async suitability(signal) {
       const gpu = await hardware(signal);
       if (!gpu.suitable) return { ...gpu, kind: 'hardware' };
-      return { suitable: true, summary: gpu.summary, notes: ['Q5_K_M with vision and 128K context. Uses the same model for fast and capable tiers.'] };
+      return { suitable: true, summary: gpu.summary, notes: ['Q5_K_M with vision and two 64K slots. Uses the same model for fast and capable tiers.'] };
     },
     async ensure(context) {
       if (await installed(context.signal)) { context.ui.log(`Using the installed llamAmpere ${version}.`); return; }
@@ -242,7 +247,7 @@ export function inklingDriver(root = join(homedir(), '.teapilot', 'runtimes', 'i
         roles: ['fast', 'capable'], source: 'Inkling 2 Mini Uncensored Q5_K_M',
         apiKeyEnv: 'INKLING_API_KEY', apiKey: null,
         model: {
-          id: modelId, provider: 'llamacpp', baseUrl, contextTokens, maxOutputTokens: 16384, concurrency: 1,
+          id: modelId, provider: 'llamacpp', baseUrl, contextTokens, maxOutputTokens: 16384, concurrency: slots,
           vision: true, toolCalling: true, supportsDeveloperRole: false, supportsUsage: true, compatibility: false,
           temperature: 1, sampling: { off: sample, low: sample, medium: sample, high: sample, xhigh: sample },
           reasoning: structuredClone(inklingReasoning),
