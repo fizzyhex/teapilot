@@ -34,11 +34,14 @@ import { skillCache } from './skills/cache.js';
 import { SkillStore } from './skills/store.js';
 import type { SkillPreferences } from './skills/settings.js';
 import type { SkillCatalog } from './workspace/skills.js';
+import { prosePrompt } from './prose.js';
 
 export interface HostRequest { prompt: string; cwd: string; workload?: Workload; web?: boolean; correction?: string; signal?: AbortSignal; history?: ConversationTurn[]; context?: TextContext[]; mode?: Mode; conversational?: boolean; authorization?: SessionGrants; access?: AccessAdmin; play?: PlayContext; workspace?: ConversationWorkspace; tier?: TierPreference; relatedTier?: Tier; sessionId?: string; taskId?: string;
   shellTurn?: import('./execution/jobs.js').ShellTurn;
   /** A side question (/btw): it sees the conversation but only reads, and its turn is not kept. */
   side?: boolean;
+  /** Headless helper work rather than a turn for a person. */
+  internal?: boolean;
   /** The session's scratchpad folder, from the surface that owns the session. */
   scratch?: string;
   /** Steers and stops a person sends while the request runs; a checkpoint's `later` writes here too. */
@@ -113,6 +116,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
   const prompt = request.prompt.trim();
   const userRequest = `${request.planAction === 'new' ? request.taskObjective ?? prompt : prompt}${request.correction ? `\nuser correction: ${request.correction}` : ''}`;
   if (!prompt || prompt.length + (request.correction?.length ?? 0) > config.policy.limits.maxPromptChars) throw new Error(`Prompt must contain 1–${config.policy.limits.maxPromptChars} characters`);
+  const prose = request.side || request.internal ? undefined : prosePrompt(config.stateDir);
   dependencies.onActivity?.({ kind: 'waiting', label: 'Checking request availability...' });
   const cwd = await realpath(request.cwd);
   if (request.authorization && request.authorization.root !== cwd) throw new Error('Session grants belong to a different repository.');
@@ -465,6 +469,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
       const parked = !previous && flow?.parked ? `${continuation(flow.parked, true)}\n\n[the person's new message follows. continue the parked workflow only if it asks you to.]\n\n` : '';
       if (parked && flow?.parked) { flow.save({ ...flow.parked, status: 'resumed' }); flow.parked = undefined; }
       const attempt = (prompt: string, resume: Resume | undefined, carrySkills?: string[]) => runAttempt({
+        prose,
         allowance: recovery.allowance ??= new RequestAllowance({ calls: request.readOnly ? Math.min(config.policy.limits.maxToolCalls, config.policy.limits.planningToolCalls ?? planningCallLimit) : config.policy.limits.maxToolCalls, modelCalls: config.policy.limits.maxTurns * (config.policy.escalation.maxEscalations + 1), timeoutMs: config.policy.limits.attemptTimeoutMs * (config.policy.escalation.maxEscalations + 1), delegations: config.policy.limits.maxJuniorTurns ?? 6 }, task, budgetLimits),
         workflow: flow, steering, onPageFrame: request.onPageFrame, config, skillCatalog, workload, tier, cwd, web: request.authorization ? activePermissions.includes('web.search') : Boolean(request.web), budget, telemetry, recovery, task, taskId: task ? taskId : undefined, readOnly: request.readOnly,
         mode: request.mode, conversational: request.conversational, side: request.side, casual, authorization: request.authorization, access: request.access, play: request.play, workspace: request.workspace,

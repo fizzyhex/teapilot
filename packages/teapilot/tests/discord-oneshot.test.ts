@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { DiscordTransport } from '../src/discord/bridge.js';
+import { AccessStore } from '../src/discord/access-store.js';
 import type { connect, GatewayHandlers, GatewayReply } from '../src/discord/gateway.js';
 import { grantView, type GrantPanel } from '../src/discord/grants-panel.js';
 import { serveDiscord } from '../src/discord/index.js';
@@ -31,7 +33,9 @@ async function oneShots() {
     return { botName: 'teapilot', username: async () => undefined, play: { post: async () => 'm', edit: async () => undefined, request: async () => undefined }, setStatus: async () => undefined, close: async () => undefined };
   };
   const controller = new AbortController();
-  const settings = { token: 'simulated-discord-token', allowedUserIds: ['op', 'friend'], channelIds: [], root: f.cwd, startMode: 'ask' as const };
+  const member = '12345678901234567';
+  const settings = { token: 'simulated-discord-token', allowedUserIds: ['op', 'friend', '12345678901234568'], channelIds: [], root: f.cwd, startMode: 'ask' as const };
+  AccessStore.at(join(f.cwd, 'discord'), settings.allowedUserIds, f.config.policy.permissions).addUser(member, '12345678901234568');
   const done = serveDiscord({ config: f.config, settings, log: () => undefined, signal: controller.signal, connect: fake, stateDir: join(f.cwd, 'discord'), teachat: false });
   cleanups.push(async () => { controller.abort(); await done; });
   await vi.waitFor(() => expect(handlers).toBeDefined());
@@ -48,12 +52,18 @@ async function oneShots() {
     transport: () => transport, startThread: () => Promise.reject(new Error('no threads')), respond: async () => undefined,
     choose: async note => { notes.push(note); return { choice: pick, settle: async settled => { notes.push(settled); }, transport: () => transport }; },
   } satisfies GatewayReply);
+  const openRepo = (authorId: string, repository: string, text = '', thread = false) => new Promise<string | undefined>(resolve => handlers!.reply({
+    authorId, authorIsBot: false, authorName: authorId, guildId: 'guild', channelId: thread ? 'thread' : 'channel', ownThread: thread, mentionsBot: false,
+    content: text, title: text, id: `interaction-${++invocations}`, oneShot: !thread, answerOnly: false, setup: {}, yolo: false, attachments: [], side: false, repository,
+    transport: () => transport, startThread: () => Promise.reject(new Error('already in a thread')), respond: async note => resolve(note),
+    choose: async () => undefined,
+  }));
   const results = (count: number) => vi.waitFor(() => expect(sent.filter(text => text.includes('Result: completed'))).toHaveLength(count), { timeout: 20_000 });
   /** Panels posted by /convo grants, oldest first. */
   const panels: GrantPanel[] = [];
   /** A slash command; resolves with its private note, or with the note its buttons settle on after `pick` is pressed. */
   const command = (authorId: string, text: string, oneShot = true, channelId = 'channel') => new Promise<string | undefined>(resolve => handlers!.command({
-    authorId, authorIsBot: false, guildId: channelId.startsWith('dm-') ? undefined : 'guild', channelId, ownThread: false, mentionsBot: false, text, oneShot, respond: async note => resolve(note),
+    authorId, authorIsBot: false, guildId: channelId.startsWith('dm-') ? undefined : 'guild', channelId, ownThread: channelId === 'thread', mentionsBot: false, text, oneShot, respond: async note => resolve(note),
     browse: async text => resolve(text),
     preview: async text => { resolve(text); return undefined; },
     grants: async panel => { panels.push(panel); resolve(grantView(panel).content); },
@@ -74,8 +84,49 @@ async function oneShots() {
   /** Messages answered as replies to them. */
   const replies: string[] = [];
   const asides = (count: number) => vi.waitFor(() => expect(sent.filter(text => /-# this is an aside/.test(text))).toHaveLength(count), { timeout: 20_000 });
-  return { stateDir: join(f.cwd, 'discord'), typed: () => typed, prompts, tools, sent, replies, reply, message, reactions, results, asides, command, complete, notes, panels, press: (index: number) => { pick = index; } };
+  return { root: f.cwd, stateDir: join(f.cwd, 'discord'), member, openRepo, typed: () => typed, prompts, tools, sent, replies, reply, message, reactions, results, asides, command, complete, notes, panels, press: (index: number) => { pick = index; } };
 }
+
+it('opens a checkout for owners and keeps its history and workspace separate from workspace chat', async () => {
+  const { root, member, openRepo, complete, reply, command, panels, prompts, results, notes } = await oneShots();
+  await mkdir(join(root, 'oolong', '.git'), { recursive: true });
+  await mkdir(join(root, 'oolong', 'leaves', '.git'), { recursive: true });
+  await mkdir(join(root, 'oolong', 'kettle', '.git'), { recursive: true });
+
+  expect(await complete('op', '/repo', 'oo')).toEqual(['oolong']);
+  expect(await complete(member, '/repo', '')).toEqual([]);
+  expect(await openRepo(member, 'oolong')).toContain('only teapilot owners');
+  expect(await openRepo('op', '../oolong')).toContain('choose a local git checkout');
+  expect(await command('op', '/collab join')).toContain('joined');
+  expect(await openRepo('op', 'oolong')).toBe('opened repo `oolong`.');
+  expect(prompts).toHaveLength(0);
+  expect(await command('op', '/workspace name oolong files')).toContain('oolong files');
+  await command('op', '/convo grants');
+  expect(panels.at(-1)?.state()).toContainEqual({ permission: 'repository.read', granted: false });
+  reply('op', 'remember oolong', [{ name: 'leaves.txt', size: 6, contentType: 'text/plain', download: async () => Buffer.from('oolong') }]);
+  await results(1);
+
+  expect(await openRepo('op', 'workspace')).toBe('opened the workspace conversation.');
+  expect(await command('op', '/workspace tree')).toContain('no files yet');
+  await command('op', '/convo grants');
+  expect(panels.at(-1)?.state().map(permission => permission.permission)).not.toContain('repository.read');
+  reply('op', 'what do you remember?');
+  await results(2);
+  expect(prompts[1]).not.toContain('remember oolong');
+
+  await openRepo('op', 'oolong', 'what do you remember now?');
+  await results(3);
+  expect(prompts[2]).toContain('remember oolong');
+  expect(await command('op', '/workspace tree')).toContain('oolong files');
+  const choices = notes.length;
+  expect(await command('op', '/workspace clear')).toBe('The workspace was already empty.');
+  expect(notes).toHaveLength(choices);
+
+  expect(await openRepo('op', 'oolong', '', true)).toBe('opened repo `oolong`.');
+  expect(await command(member, '/new', false, 'thread')).toContain('only teapilot owners');
+  await command('op', '/convo grants', false, 'thread');
+  expect(await panels.at(-1)?.press('repository.read', member)).toContain('only teapilot owners');
+}, 60_000);
 
 it('continues one history per person per channel across one-shot replies, and /convo clear ends it', async () => {
   const { prompts, reply, results, command } = await oneShots();

@@ -36,9 +36,9 @@ Operators add users and grant extra access by asking teapilot, for example "let 
 
 ## Access and approvals
 
-Access works as in the CLI. Sessions start in `ask` mode at the configured repository root, `/mode code` asks for repository access, and shell commands and large overwrites always ask.
+Sessions start in `ask` mode with a conversation workspace. Owners (the configured operators) use `/repo` to open a local checkout in `code` mode. Repository access, shell commands and large overwrites use the usual approvals.
 
-Approvals are **Approve** / **Deny** buttons that only operators can click, except network requests, which users can answer too. There is no auto-approve. Unanswered approvals are denied after 10 minutes, or when teapilot stops.
+Approvals use **Approve** / **Deny** buttons. Users can answer network approvals in regular workspace conversations, and owners answer approvals in repo conversations. Owners can set `yolo` on a prompt to auto-approve its requests. Unanswered approvals are denied after 10 minutes, or when teapilot stops.
 
 ## Setup
 
@@ -49,7 +49,7 @@ Approvals are **Approve** / **Deny** buttons that only operators can click, exce
 3. Paste the token. teapilot asks before contacting Discord to check it.
 4. Enter the operators' Discord user IDs. To copy one, enable Developer Mode (Settings → Advanced), right-click the user, and choose **Copy User ID**.
 5. Optionally, add channel IDs where @mentions should work. With none, teapilot answers DMs only.
-6. Choose the repository root. It defaults to `--cwd`.
+6. Choose a Git checkout or the folder containing your checkouts. It defaults to `--cwd`.
 7. Open the printed invite link to add the bot to a server. Discord only delivers DMs from people who share a server with the bot.
 
 Settings are stored as `DISCORD_*` values in the profile's private `.env`. The token is redacted from logs and messages.
@@ -61,7 +61,7 @@ All the [session commands](02-commands.md#interactive-use) work, except:
 - `/stop` cancels the running turn. Edits already made remain on disk.
 - `/convo clear` clears the conversation. If the workspace has files, a button offers to clear them too. `/new` clears both.
 - `/convo grants` posts the conversation's access as buttons: green is granted, grey is not. Press one to revoke it or ask for it; anyone other than an operator needs an operator's approval. Access lasts until revoked, restarts included, and can be set before the conversation continues.
-- `/cd` is unavailable. Change the root with `teapilot discord setup`.
+- `/repo` opens a checkout with its own conversation and workspace. Owners can autocomplete checkout names or enter a path relative to the configured folder. Use `.` for the configured checkout or `workspace` to return to regular workspace chat. In a server channel where teapilot can post, it opens a thread others can read. Owners control the repo conversation.
 - `/btw` at the start of a message asks a side question. The answer is public in a message, and only visible to you through `/prompt` or `/reply`, with a menu to post it as is, compactly behind a button, or summarised.
 - `/plan` at the start of a message asks for an implementation plan, and `/rfc` for a design proposal. Nothing is changed until you say "go ahead". A plan arrives as an embed with buttons to approve it, assign juniors, or request a change; the embed updates as the plan is refined.
 
@@ -90,6 +90,7 @@ Operators and users can reach teapilot from any channel:
 | Use | For |
 | --- | --- |
 | `/prompt` | Ask something, optionally choosing the `mode` and `reasoning`, attaching up to four files, or setting `yolo` to approve every action it asks for (operators only) |
+| `/repo` | Open a local checkout (owners only), with an optional first prompt and the same options as `/prompt` |
 | `/reply` | Ask something |
 | `/collab join` | Send your `/prompt` and `/reply` to a conversation everyone in the channel shares. `/collab leave` goes back to your own, and `/collab fork` leaves with a copy of it |
 | Right-click a message → **Apps → Reply** | Have teapilot respond to that message |

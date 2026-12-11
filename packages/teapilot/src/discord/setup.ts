@@ -3,7 +3,6 @@ import { resolve } from 'node:path';
 import { parse } from 'dotenv';
 import { during } from '../activity.js';
 import { exists } from '../config.js';
-import { singleRepository } from '../execution/grants.js';
 import { saveEnvironment } from '../setup/index.js';
 import type { SetupUI } from '../setup/terminal.js';
 import { discordKeys, DiscordNotConfigured, idList, isSnowflake, readDiscordSettings } from './settings.js';
@@ -65,8 +64,8 @@ export function summaryLines(draft: DiscordDraft, env: Record<string, string>): 
     `  Bot:        ${draft.application.name}${configured && draft.token !== env.DISCORD_BOT_TOKEN ? ' (new token)' : ''}`,
     `  Operators:  ${operators}${was(operators, idList(env.DISCORD_ALLOWED_USER_IDS).join(', '))}`,
     `  Where:      ${where(draft.channels)}${was(where(draft.channels), where(savedChannels(env)))}`,
-    `  Repository: ${draft.root}${was(draft.root.replace(/\\/g, '/'), env.DISCORD_ROOT ?? '')}`,
-    '  Sessions start in ask mode, and each channel task gets its own thread. /mode code, shell commands and large overwrites ask for button approval.',
+    `  Repo directory: ${draft.root}${was(draft.root.replace(/\\/g, '/'), env.DISCORD_ROOT ?? '')}`,
+    '  Owners open local checkouts with /repo. Repository access, shell commands and large overwrites ask for button approval.',
   ];
 }
 
@@ -148,8 +147,7 @@ async function linearDiscord({ api, env, directory, cwd }: DiscordSetupContext, 
     ui.log('Invalid ID. Enter channel IDs (17–20 digit numbers), or none for DMs only.');
   }
   let root: string | undefined;
-  while (!(root = await resolveRoot(cwd, (await ui.input('Repository root for Discord sessions', env.DISCORD_ROOT ?? cwd, false, signal)).trim()))) ui.log('Enter an existing directory.');
-  if (!await singleRepository(root)) ui.log('Note: this is not a single Git repository. Code sessions work best rooted at one repository.');
+  while (!(root = await resolveRoot(cwd, (await ui.input('Git checkout or folder containing checkouts for /repo', env.DISCORD_ROOT ?? cwd, false, signal)).trim()))) ui.log('Enter an existing directory.');
 
   const draft: DiscordDraft = { token, application, operators, channels, root };
   ui.log('\nReady to save');
@@ -179,7 +177,7 @@ export async function discordStatus(directory: string, ui: SetupUI, signal: Abor
     `Discord: configured (${directory})`,
     `  Operators: ${settings.allowedUserIds.length}`,
     `  Where: ${where(settings.channelIds)}`,
-    `  Repository root: ${settings.root}`,
+    `  Repo directory: ${settings.root}`,
     `  Start mode: ${settings.startMode}`,
   ].join('\n'));
   if (!await ui.confirm('Check the bot token with discord.com?', signal)) { ui.log('Token: not tested.'); return true; }

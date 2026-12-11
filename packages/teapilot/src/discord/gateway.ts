@@ -5,7 +5,7 @@ import type { IncomingMessage } from './access.js';
 import type { SideAnswer } from './aside-store.js';
 import type { CardButton, CardControls, DiscordTransport } from './bridge.js';
 import { browseGone, browseModal, browseModalPrefix, browsePrefix, browseRows, browseSubmit, type BrowseAction, type BrowseSession, type WorkspaceBrowser } from './browse.js';
-import { attachmentOption, commandText, discordCommands, interactionLifetimeMs, pageOption, pasteCommand, previewCommand, promptAttachments, promptCommand, promptSetup, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptEfforts, type PromptSetup } from './commands.js';
+import { attachmentOption, commandText, discordCommands, interactionLifetimeMs, pageOption, pasteCommand, previewCommand, promptAttachments, promptCommand, promptSetup, repoCommand, repoOption, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptEfforts, type PromptSetup } from './commands.js';
 import { isAside } from '../chat.js';
 import type { Permission } from '../execution/grants.js';
 import { grantPrefix, grantsGone, grantView, type GrantPanel } from './grants-panel.js';
@@ -72,7 +72,7 @@ export interface GatewayCompletion extends IncomingMessage {
   /** Up to 25 suggestions; the first ones win. */
   respond(choices: string[]): Promise<void>;
 }
-/** /reply or the Reply context menu: `content` is what teapilot receives, `title` names a new thread. */
+/** A prompt command or the Reply menu. `content` goes to teapilot and `title` names a new thread. */
 export interface GatewayReply extends Omit<GatewayMessage, 'replyChain' | 'replyTransport' | 'react'> {
   title: string;
   /** Interaction id, unique per invocation. */
@@ -87,6 +87,8 @@ export interface GatewayReply extends Omit<GatewayMessage, 'replyChain' | 'reply
   answerOnly: boolean;
   /** The mode and tier chosen with /prompt, applied before `content`. */
   setup: PromptSetup;
+  /** From /repo: checkout relative to the configured catalog, or "workspace". */
+  repository?: string;
   /** From /prompt: every approval this prompt asks for passes without asking, if an operator sent it. */
   yolo: boolean;
   /** A side question (/btw): `respond()` keeps a private reply open, and `transport()` answers there, for the asker alone. */
@@ -235,8 +237,8 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
   const editable = (payload: FeedMessage): CardMessage => ({ ...payload, flags: payload.flags === MessageFlags.SuppressNotifications ? undefined : payload.flags });
   const pending = new Map<string, { text: string; users: boolean; resolve(approved: boolean): void }>();
   const pendingContinuations = new Map<string, { text: string; claim(): boolean; resolve(outcome: 'approved' | 'denied' | 'auto-approved', actor?: string): void }>();
-  // Checkpoint cards: anyone who may use teapilot here can continue, steer or stop; details are private.
-  const pendingCheckpoints = new Map<string, { details: string; steering(): boolean; resolve(decision: CheckpointDecision, actor?: string): void }>();
+  // Checkpoint cards carry the conversation's control rules.
+  const pendingCheckpoints = new Map<string, { details: string; mayControl?: CheckpointAsk['mayControl']; steering(actor?: string): boolean; resolve(decision: CheckpointDecision, actor?: string): void }>();
   const cards = new Map<string, CardControls['press']>();
   const shellCards = new Map<string, ShellCard['press']>();
   const rememberShell = (id: string, card: ShellCard) => {
@@ -340,7 +342,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     const session = checkpointSession(text, timeoutMs, ask, signal,
       verdict => void posted?.then(message => revise(message.id, { content: settleContinuationText(text, verdict), components: [], ...quiet })).catch(noop),
       () => pendingCheckpoints.delete(nonce));
-    pendingCheckpoints.set(nonce, { details, resolve: session.resolve, steering: session.steering });
+    pendingCheckpoints.set(nonce, { details, mayControl: ask.mayControl, resolve: session.resolve, steering: session.steering });
     posted = post({ content: session.content, components: [checkpointRow(nonce, session.live)] as unknown as Payload['components'], ...quiet });
     // A card that can't be posted asks nobody: the work carries on.
     return posted.then(() => session.decided, () => { session.close(); return { action: 'continue' as const }; });
@@ -539,8 +541,10 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     // Servers where teapilot is only user-installed, or where it lacks Send Messages, still allow interaction replies.
     // A user install reports the user's default permissions, which can look like the right to post, so the install type decides first.
     const guildInstalled = interaction.authorizingIntegrationOwners[ApplicationIntegrationType.GuildInstall] !== undefined;
+    const postingPermissions = thread ? [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessagesInThreads]
+      : [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.CreatePublicThreads];
     const cannotPost = interaction.inGuild()
-      ? !guildInstalled || !interaction.appPermissions?.has([PermissionFlagsBits.ViewChannel, thread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages])
+      ? !guildInstalled || (thread && thread.ownerId !== client.user?.id) || !interaction.appPermissions?.has(postingPermissions)
       : interaction.context === InteractionContextType.PrivateChannel;
     return { channel, thread, oneShot: !channel || cannotPost };
   };
@@ -722,10 +726,12 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     let answered = false;
     const { channel, thread, oneShot } = await placement(interaction);
     const target = interaction.isMessageContextMenuCommand() ? interaction.targetMessage : undefined;
-    const isPrompt = interaction.isChatInputCommand() && interaction.commandName === promptCommand;
-    const text = interaction.isChatInputCommand() ? interaction.options.getString(isPrompt ? 'prompt' : 'message', true).trim() : strip(target?.content ?? '', self.id);
+    const repository = interaction.isChatInputCommand() && interaction.commandName === repoCommand
+      ? interaction.options.getString(repoOption, true) : undefined;
+    const isPrompt = interaction.isChatInputCommand() && [promptCommand, repoCommand].includes(interaction.commandName);
+    const text = interaction.isChatInputCommand() ? interaction.options.getString(isPrompt ? 'prompt' : 'message', repository === undefined)?.trim() ?? '' : strip(target?.content ?? '', self.id);
     // The Reply menu quotes someone's message; only a person's own /btw is a side question.
-    const side = !target && isAside(text);
+    const side = repository === undefined && !target && isAside(text);
     const respond = async (note?: string) => {
       if (answered) { if (note) await interaction.followUp({ content: note, flags: MessageFlags.Ephemeral }); return; }
       answered = true;
@@ -768,6 +774,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       oneShot,
       answerOnly: !!target,
       setup,
+      repository,
       yolo,
       attachments: files,
       side,
@@ -776,7 +783,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
         const options = { name: name.slice(0, 90) || 'teapilot', autoArchiveDuration: ThreadAutoArchiveDuration.OneDay };
         if (target) return await target.startThread(options);
         // A slash command has no message to anchor a thread, so echo the prompt and open the thread on it.
-        const response = await interaction.reply({ content: `<@${interaction.user.id}>: ${text}`.slice(0, MESSAGE_LIMIT), ...quiet, withResponse: true });
+        const response = await interaction.reply({ content: `<@${interaction.user.id}>: ${text || name}`.slice(0, MESSAGE_LIMIT), ...quiet, withResponse: true });
         answered = true;
         const message = response.resource?.message;
         if (!message) throw new Error('Discord did not return the message to start a thread on.');
@@ -846,7 +853,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     }
     // Only the Reply menu reads this; drop it for every other interaction so the map stays empty.
     if (!(interaction.isMessageContextMenuCommand() && interaction.commandName === replyMenu)) interactionReplies.delete(interaction.id);
-    if (interaction.isMessageContextMenuCommand() && interaction.commandName === replyMenu || interaction.isChatInputCommand() && [replyCommand, promptCommand].includes(interaction.commandName)) {
+    if (interaction.isMessageContextMenuCommand() && interaction.commandName === replyMenu || interaction.isChatInputCommand() && [replyCommand, promptCommand, repoCommand].includes(interaction.commandName)) {
       const self = client.user;
       if (self && (interaction.isMessageContextMenuCommand() || interaction.isChatInputCommand())) await reply(interaction, self).catch(error => log(`Discord: ${error instanceof Error ? error.message : String(error)}`));
       return;
@@ -922,7 +929,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
     if (interaction.isAutocomplete()) {
       const self = client.user;
       const thread = interaction.channel?.isThread() ? interaction.channel : undefined;
-      const text = commandText(interaction.commandName, interaction.options.getSubcommand(false));
+      const text = interaction.commandName === repoCommand ? '/repo' : commandText(interaction.commandName, interaction.options.getSubcommand(false));
       const respond = async (choices: string[]) => {
         await interaction.respond(choices.slice(0, 25).map(choice => ({ name: choice.slice(0, 100), value: choice.slice(0, 100) })));
       };
@@ -968,6 +975,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       const checkpoint = pendingCheckpoints.get(interaction.customId.slice(checkpointModalPrefix.length));
       const text = interaction.fields.getTextInputValue('steer').trim();
       if (!checkpoint) { await interaction.reply({ content: 'this checkpoint has already moved on.', flags: MessageFlags.Ephemeral }).catch(noop); return; }
+      if (checkpoint.mayControl?.(interaction.user.id) === false) { await interaction.reply({ content: 'only teapilot owners can control this checkpoint.', flags: MessageFlags.Ephemeral }).catch(noop); return; }
       if (interaction.isFromMessage()) await interaction.deferUpdate().catch(noop);
       else await interaction.reply({ content: 'steering.', flags: MessageFlags.Ephemeral }).catch(noop);
       checkpoint.resolve(text ? { action: 'steer', text } : { action: 'continue' }, interaction.user.id);
@@ -1122,12 +1130,13 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
         await interaction.reply({ content: checkpointDetailsText(checkpoint.details, MESSAGE_LIMIT), flags: MessageFlags.Ephemeral, ...quiet }).catch(noop);
         return;
       }
+      if (checkpoint.mayControl?.(interaction.user.id) === false) { await interaction.reply({ content: 'only teapilot owners can control this checkpoint.', flags: MessageFlags.Ephemeral }).catch(noop); return; }
       if (!settings.allowedUserIds.includes(interaction.user.id) && handlers.allowed?.(interaction.user.id) !== true) {
         await interaction.reply({ content: 'You are not allowed to use teapilot.', flags: MessageFlags.Ephemeral }).catch(noop);
         return;
       }
       if (action === 'steer') {
-        if (!checkpoint.steering()) { await interaction.reply({ content: 'this checkpoint has already moved on.', flags: MessageFlags.Ephemeral }).catch(noop); return; }
+        if (!checkpoint.steering(interaction.user.id)) { await interaction.reply({ content: 'this checkpoint has already moved on.', flags: MessageFlags.Ephemeral }).catch(noop); return; }
         await interaction.showModal(checkpointModal(nonce) as unknown as APIModalInteractionResponseCallbackData).catch(noop);
         return;
       }

@@ -29,7 +29,7 @@ export function summariser(options: {
     if (!authorization.allows('inference')) throw new Error('You no longer have teapilot access.');
     const text = answer.parts.map(part => part.text).join('\n').replace(asideNote, '').trim();
     const request: HostRequest = {
-      cwd: options.root, mode: 'chat', authorization, signal: options.signal, tier: 'fast',
+      cwd: options.root, mode: 'chat', authorization, signal: options.signal, tier: 'fast', internal: true,
       skills: options.skills?.(answer.userId),
       prompt: [
         'Shorten the answer below so it can be posted in a Discord channel, where everyone can read it. Keep what answers the question and drop the rest.',

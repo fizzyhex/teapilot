@@ -113,6 +113,8 @@ export interface ConversationOptions {
   play?: { runtime: PlayRuntime; channelId?: string; post?: StartOptions['post']; conversation?: string };
   /** Each conversation's workspace: attachments and files teapilot makes, kept under the same key as its apps. */
   files?: WorkspaceStore;
+  /** Whether Discord explicitly opened a checkout for this conversation. */
+  repository?: boolean;
   /** Runs commands in those workspaces. */
   sandbox?: WorkspaceSandbox;
   shellJobs?: ShellJobs;
@@ -159,6 +161,7 @@ export class Conversation {
 
   /** Deliver a message from an allowed person. Local commands take effect immediately. */
   push(text: string, options: Omit<InboxMessage, 'text'> & { answerOnly?: boolean; queueNotice?: () => QueueNotice | undefined } = {}): void {
+    if (this.options.repository && !this.operator(options.sender)) return;
     // Only the next turn is answer-only, and only if nothing is running to change mid-turn.
     if (options.answerOnly && !this.turn) this.answerOnly = true;
     const trimmed = text.trim();
@@ -169,7 +172,7 @@ export class Conversation {
       else void this.say('nothing is running.', true);
       return;
     }
-    if (command === '/cd') { void this.say('The repository root is fixed for Discord sessions. Change it with teapilot discord setup.', true); return; }
+    if (command === '/cd') { void this.say('use the /repo slash command to open a checkout.', true); return; }
     if (command === '/skills' && this.options.skills) {
       void this.options.skills.command(trimmed.slice(7).trim(), options.sender).then(text => this.say(text, true), error => this.say(error instanceof Error ? error.message : String(error), true));
       return;
@@ -276,7 +279,10 @@ export class Conversation {
     const text = this.options.redact(`**${view.title}**\n${view.lines.map(line => `-# ${line}`).join('\n')}`);
     const signals = [this.options.request.signal, this.turn?.signal, signal].filter((value): value is AbortSignal => Boolean(value));
     const later = (decision: CheckpointDecision) => { this.options.log(`${this.options.key}: checkpoint ${view.record.generation} ${decision.action} (late)`); view.later(decision); };
-    const decision = await ask(text, this.options.redact(view.details), AbortSignal.any(signals), this.options.checkpointTimeoutMs ?? checkpointWaitMs, { pause: view.pause, fallback: view.fallback, later, until: view.until });
+    const decision = await ask(text, this.options.redact(view.details), AbortSignal.any(signals), this.options.checkpointTimeoutMs ?? checkpointWaitMs, {
+      pause: view.pause, fallback: view.fallback, later, until: view.until,
+      ...(this.options.repository ? { mayControl: (id: string) => this.operator(id) } : {}),
+    });
     this.options.log(`${this.options.key}: checkpoint ${view.record.generation} ${decision.action}${view.pause ? '' : ' (routine)'}`);
     return decision;
   };
@@ -307,7 +313,7 @@ export class Conversation {
     // A network request only reaches hosts named in the approval, so anyone using the conversation may answer it.
     const outcome = await (continuationBudget
       ? this.options.transport.askContinuationBudget?.(parts.at(-1) ?? 'continue this run?', signal, 45_000) ?? Promise.resolve('denied' as const)
-      : this.options.transport.askApproval(parts.at(-1) ?? 'Approval needed.', signal, approval.kind === 'network').then(approved => approved ? 'approved' as const : 'denied' as const)).finally(() => {
+      : this.options.transport.askApproval(parts.at(-1) ?? 'Approval needed.', signal, !this.options.repository && approval.kind === 'network').then(approved => approved ? 'approved' as const : 'denied' as const)).finally(() => {
       if (!live || !previous) return;
       // Put the phase back unless something else, such as Stop, changed it meanwhile.
       const current = live.card.set(previous);
@@ -335,7 +341,8 @@ export class Conversation {
 
   private planControls(state: PlanState, actions: PlanAction[]): PlanControls {
     const { access } = this.options;
-    const refusal = (userId: string) => access && access.roleOf(userId) === undefined ? 'You are not allowed to use teapilot.'
+    const refusal = (userId: string) => this.options.repository && !this.operator(userId) ? 'only teapilot owners can control this plan.'
+      : access && access.roleOf(userId) === undefined ? 'You are not allowed to use teapilot.'
       : this.plan !== state || state.done ? 'This plan has been replaced or settled.'
       : state.revising ? 'teapilot is already working on this plan.' : undefined;
     return { actions, refusal, press: (action, user, request) => {
@@ -391,8 +398,10 @@ export class Conversation {
     // With roles in force, a turn without a known sender holds nothing.
     base.authorization?.setCaller(access ? this.speaker ? access.callerFor(this.speaker) : () => ({ permissions: [] }) : undefined);
     const { play, files, sandbox, transport } = this.options;
-    // A conversation with a workspace is offered its repository only in Code mode in one; otherwise nothing asks for it.
-    base.authorization?.withhold(files && !await repositoryOffered(base.cwd, base.mode) ? repositoryPermissions : []);
+    // An explicitly selected checkout has already been validated when the conversation opens.
+    const repository = this.options.repository;
+    const offered = repository === undefined ? !files || await repositoryOffered(base.cwd, base.mode) : repository && base.mode === 'code';
+    base.authorization?.withhold(offered ? [] : repositoryPermissions);
     const conversation = play?.conversation ?? this.options.key;
     const workspace: ConversationWorkspace | undefined = files && { store: files, conversation, sandbox, delivery: 'post', inline: Boolean(transport.answer) && base.side !== true,
       send: transport.sendFiles && (async (text, sent) => { await transport.sendFiles!(this.options.redact(text), sent); }) };

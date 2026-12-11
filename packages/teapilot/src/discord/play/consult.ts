@@ -25,7 +25,7 @@ export function consultant(options: {
     });
     if (!authorization.allows('inference')) throw new Error(`The app's owner no longer has teapilot access.`);
     const request: HostRequest = {
-      cwd: options.root, mode: 'chat', authorization, signal: options.signal, tier: 'fast',
+      cwd: options.root, mode: 'chat', authorization, signal: options.signal, tier: 'fast', internal: true,
       skills: options.skills?.(play.owner.id, play.conversation),
       prompt: [
         `A Discord app you built, "${play.title}", asks for the text below. Reply with only the text the app should receive: it is handed to the app's code and may be shown to players.`,

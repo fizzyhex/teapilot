@@ -478,12 +478,12 @@ it('requests code access through an approval and keeps the mode when denied', as
   expect(authorization.list()).not.toContain('repository.write');
 });
 
-it('refuses /cd so the repository root stays fixed', async () => {
+it('points /cd at the /repo slash command', async () => {
   const { sent, transport } = discord();
   const run = vi.fn(async () => result);
   const { chat } = conversation({ transport, run });
   chat.push('/cd ..');
-  await vi.waitFor(() => expect(sent.some(text => text.includes('root is fixed'))).toBe(true));
+  await vi.waitFor(() => expect(sent.some(text => text.includes('/repo slash command'))).toBe(true));
   expect(run).not.toHaveBeenCalled();
 });
 

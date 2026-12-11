@@ -15,7 +15,7 @@ export function checkpointRow(nonce: string, live = false) {
 }
 
 /** How the host wants a checkpoint asked: see CheckpointView. */
-export interface CheckpointAsk { pause: boolean; fallback: 'continue' | 'stop'; later?: (decision: CheckpointDecision) => void; until?: AbortSignal }
+export interface CheckpointAsk { pause: boolean; fallback: 'continue' | 'stop'; later?: (decision: CheckpointDecision) => void; until?: AbortSignal; mayControl?: (actor: string) => boolean }
 /** How a card is asked when nothing says otherwise: it waits, then continues. */
 export const pausedCheckpoint: CheckpointAsk = { pause: true, fallback: 'continue' };
 
@@ -40,7 +40,7 @@ export function checkpointSession(text: string, timeoutMs: number, ask: Checkpoi
   // Nothing more can reach the work: the request ended, or a newer checkpoint took over.
   const quiet = () => end(live ? '-# carried on' : checkpointVerdict({ action: 'continue' }), { action: 'continue' });
   const resolve = (decision: CheckpointDecision, actor?: string) => {
-    if (settled) return;
+    if (settled || (ask.mayControl && (!actor || !ask.mayControl(actor)))) return;
     if (!live) return end(checkpointVerdict(decision, actor), decision);
     if (decision.action === 'continue') return;
     ask.later?.(decision);
@@ -57,8 +57,8 @@ export function checkpointSession(text: string, timeoutMs: number, ask: Checkpoi
     /** Ends the card as if the work had moved on; for a card that could not be shown. */
     close: () => quiet(),
     /** A steer form is opening: a paused card holds for it, a live one only needs to still be open. */
-    steering: () => {
-      if (settled) return false;
+    steering: (actor?: string) => {
+      if (settled || (ask.mayControl && (!actor || !ask.mayControl(actor)))) return false;
       if (!live) { clearTimeout(timer); timer = setTimeout(() => end(checkpointVerdict({ action: ask.fallback }, undefined, true), { action: ask.fallback }), steerHoldMs); }
       return true;
     },

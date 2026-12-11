@@ -46,6 +46,7 @@ import { checkpointInspection, checkpointTool, taskwriteTool, workflowTasks, typ
 import { steerNotice, type Steer, type Steering } from './steering.js';
 
 export interface AttemptInput {
+  prose?: string;
   config: Config; tier: Tier; workload: Workload; cwd: string; prompt: string; web: boolean;
   budget: SpendGovernor; telemetry: Telemetry; approve: Approve; signal?: AbortSignal;
   history?: ConversationTurn[]; onEvent?: EventSink; onActivity?: ActivitySink; beforeMutation?: BeforeMutation;
@@ -456,6 +457,7 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptResult> {
   /** A window limit reached while a checkpoint can still be made asks for one instead of ending the attempt. */
   const windowClosed = () => { if (!checkpointing || checkpointed) return false; raise('final', 'tool_calls'); return true; };
   const setup = await compose();
+  if (!input.junior && input.prose) setup.systemPrompt += '\n\n' + input.prose;
   await flow?.useRoot(effectiveConfig.policy.permissions.includes('repository.read') ? input.cwd : workspaceFolder && hasRepository(workspaceFolder) ? workspaceFolder : undefined);
   if (!model.toolCalling && setup.tools.length) throw new Error('Selected model cannot use the required tools');
   // Earlier turns get at most half of what the instructions, tools and request leave, so this turn's own

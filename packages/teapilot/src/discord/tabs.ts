@@ -1,5 +1,4 @@
 import { during } from '../activity.js';
-import { singleRepository } from '../execution/grants.js';
 import { saveEnvironment } from '../setup/index.js';
 import { runTabs, type ScreenTab, type SetupScreen } from '../setup/screen.js';
 import type { SetupUI } from '../setup/terminal.js';
@@ -172,20 +171,21 @@ async function editIds(s: Session, list: 'operators' | 'channels', text: ListTex
 
 async function repository(s: Session): Promise<TabResult> {
   const { screen } = s;
-  screen.log('This will be the default directory for sessions in coding mode - activated with `/mode code`.');
+  const description = 'Owners use /repo to open this checkout or checkouts inside this folder.';
+  screen.log(description);
   let note: string | undefined;
   for (;;) {
     // A choice first, like the other tabs, so ←/→ still switch tabs; the text box opens only on request.
     screen.log(`Current: ${s.root}`);
     if (note) screen.log(note);
     if (await screen.choose('Repository', ['Next tab', 'Change directory'], 0) === 0) return 'save';
-    const root = await resolveRoot(s.context.cwd, await screen.input('Repository root for Discord sessions', s.root));
+    const root = await resolveRoot(s.context.cwd, await screen.input('Git checkout or folder containing checkouts for /repo', s.root));
     screen.clear();
-    screen.log('This will be the default directory for sessions in coding mode - activated with `/mode code`.');
+    screen.log(description);
     if (!root) { note = 'Could not find that directory. Enter an existing one.'; continue; }
     s.root = root;
     screen.mark('root', root.replace(/\\/g, '/') === s.context.env.DISCORD_ROOT ? undefined : 'changed');
-    note = await singleRepository(root) ? undefined : `Note: ${root} is not a single Git repository! Code sessions work best rooted at one repository.`;
+    note = undefined;
   }
 }
 

@@ -22,6 +22,8 @@ export const interactionLifetimeMs = 14 * 60_000;
 /** Commands that start or continue a conversation instead of controlling one; the gateway handles them itself. */
 export const replyCommand = 'reply';
 export const promptCommand = 'prompt';
+export const repoCommand = 'repo';
+export const repoOption = 'repository';
 /** Joins, leaves or forks the conversation everyone in a channel shares, where teapilot answers through the interaction. */
 export const collabCommand = 'collab';
 /** /workspace tree's folder, which Discord completes as it is typed. */
@@ -48,16 +50,20 @@ export const attachmentOption = (index: number) => `attachment${index + 1}`;
 const defaultEffortTiers = { off: reasoningTier.off, low: reasoningTier.low, medium: reasoningTier.medium };
 export type PromptEfforts = boolean | Record<string, TierPreference>;
 const effortTiers = (efforts: PromptEfforts) => typeof efforts === 'boolean' ? (efforts ? inklingEffortTiers : defaultEffortTiers) : efforts;
-const promptOptions = (effortTiers: Record<string, TierPreference> = defaultEffortTiers): Option[] => [
-  { type: 3, name: 'prompt', description: 'What to ask teapilot', required: true },
+const promptOptions = (effortTiers: Record<string, TierPreference> = defaultEffortTiers, required = true): Option[] => [
+  { type: 3, name: 'prompt', description: 'What to ask teapilot', required },
   optional('mode', 'Session mode for this and later turns', modes),
   optional('reasoning', 'Reasoning effort for this and later turns', Object.keys(effortTiers)),
   { type: 5, name: 'yolo', description: 'Approve every action this prompt asks for without asking (operators only)', required: false },
   ...Array.from({ length: promptAttachments }, (_, index): Option => ({ type: 11, name: attachmentOption(index), description: 'A file for teapilot to read', required: false })),
 ];
+const repoOptions = (efforts?: Record<string, TierPreference>): Option[] => [
+  { type: 3, name: repoOption, description: 'Local checkout or workspace', required: true, autocomplete: true },
+  ...promptOptions(efforts, false),
+];
 const subcommand = (name: string, description: string, options?: Option[]) => ({ type: 1 as const, name, description, ...(options ? { options } : {}) });
 
-/** These mirror the session commands the bridge already understands; /cd is fixed for Discord. */
+/** These mirror the session commands the bridge already understands. */
 export const commandDefinitions: CommandDefinition[] = [
   { name: 'skills', description: 'Choose repository skill sets and individual skills', options: [
     ...['list', 'enable', 'disable', 'add', 'remove', 'update'].map(action => subcommand(action, `${action} skill sets or skills`, [
@@ -83,6 +89,7 @@ export const commandDefinitions: CommandDefinition[] = [
     ...everywhere,
   },
   { name: promptCommand, description: 'Talk to teapilot with a chosen mode and reasoning', options: promptOptions(), ...everywhere },
+  { name: repoCommand, description: 'Open a local Git checkout (owners only)', options: repoOptions(), ...everywhere },
   {
     name: collabCommand, description: 'The conversation everyone in this channel shares',
     options: [
@@ -117,12 +124,18 @@ export const commandDefinitions: CommandDefinition[] = [
   { name: 'new', description: 'Clear the conversation and the workspace', ...everywhere },
   { name: 'stop', description: 'Cancel the running turn', ...everywhere },
   { name: 'tasks', description: 'See background shell commands in this conversation', ...everywhere },
+  { name: 'prose', description: 'manage prose mode for everyone (operators only)', options: [
+    subcommand('status', 'show whether prose mode is on'),
+    subcommand('on', 'turn prose mode on for everyone'),
+    subcommand('off', 'turn prose mode off for everyone'),
+  ], ...everywhere },
   { name: 'help', description: 'Show teapilot commands' },
 ];
 
 export function discordCommands(efforts: PromptEfforts): CommandDefinition[] {
   return efforts ? commandDefinitions.map(command => command.name === promptCommand
-    ? { ...command, options: promptOptions(effortTiers(efforts)) } : command) : commandDefinitions;
+    ? { ...command, options: promptOptions(effortTiers(efforts)) }
+    : command.name === repoCommand ? { ...command, options: repoOptions(effortTiers(efforts)) } : command) : commandDefinitions;
 }
 
 /** Server-install only, for when Discord rejects user-install registration because the portal has it disabled. */
@@ -132,7 +145,7 @@ export const withoutUserInstall = (definitions: CommandDefinition[]): CommandDef
 /** The session text equivalent to an invocation, or undefined for anything teapilot does not define. */
 export function commandText(name: string, subcommandName?: string | null, argument?: string | null, scope?: string | null): string | undefined {
   const definition = commandDefinitions.find(candidate => candidate.name === name);
-  if (!definition || !('description' in definition) || [replyCommand, promptCommand, pasteCommand].includes(name)) return undefined;
+  if (!definition || !('description' in definition) || [replyCommand, promptCommand, repoCommand, pasteCommand].includes(name)) return undefined;
   if (name === 'permissions') {
     if (subcommandName === 'list') return '/permissions';
     return (subcommandName === 'grant' || subcommandName === 'revoke') && argument ? `/${subcommandName} ${argument}` : undefined;

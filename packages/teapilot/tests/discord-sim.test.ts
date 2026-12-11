@@ -515,16 +515,17 @@ it.skipIf(!gitBash())('backgrounds an approved running shell from Discord and up
   cleanups.push(async () => { controller.abort(); await done; });
   await vi.waitFor(() => expect(world.connected).toBe(true));
 
-  world.say('op', '/mode code');
+  expect(await world.slash('op', '/repo .', 'channel')).toContain('opened #thread-1');
+  world.say('op', '/mode code', 'thread-1');
   const wait = { timeout: 10_000 };
   for (let i = 0; i < 2; i++) {
     const pending = await vi.waitFor(() => {
       const card = world.pendingApproval();
-      expect(card).toBeDefined();
+      expect(card, `approval ${i + 1}: ${world.screen('thread-1')}`).toBeDefined();
       return card!;
     }, wait);
     await world.click('op', pending.id, 'approve');
-    if (!i) world.say('op', 'Run my long build and continue working.');
+    if (!i) world.say('op', 'Run my long build and continue working.', 'thread-1');
   }
   const turn = await vi.waitFor(() => {
     const card = world.messages.find(message => message.components.some(row => row.components.some(control => control.custom_id === 'teapilot-card:background')));
@@ -532,11 +533,11 @@ it.skipIf(!gitBash())('backgrounds an approved running shell from Discord and up
     return card!;
   }, wait);
   expect(await world.click('op', turn.id, 'background')).toContain('the shell is running in the background.');
-  await vi.waitFor(() => expect(world.screen('dm-op')).toContain('Result: completed'), wait);
+  await vi.waitFor(() => expect(world.screen('thread-1')).toContain('Result: completed'), wait);
   const job = world.messages.find(message => message.embeds.some(embed => embed.title === 'running in the background'))!;
   expect(job.embeds[0]!.description).toBe('start a long build');
   expect(await world.click('stranger', job.id, 'output')).toContain('only the person who started');
-  const tasks = await world.slash('op', '/tasks');
+  const tasks = await world.slash('op', '/tasks', 'thread-1');
   expect(tasks).toContain('running');
   expect(tasks).not.toContain('printf');
   expect(await world.click('op', job.id, 'output')).toContain('[REDACTED]');

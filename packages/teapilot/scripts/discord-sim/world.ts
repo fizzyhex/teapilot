@@ -78,7 +78,7 @@ export interface Message {
   /** Whitelisted users may answer the approval too, not only operators. */
   approvalUsers?: boolean;
   /** Set while a checkpoint card waits for continue, steer or stop. */
-  checkpoint?: { nonce: string; details: string; resolve(decision: CheckpointDecision, actor?: string): void; steering(): boolean };
+  checkpoint?: { nonce: string; details: string; mayControl?(actor: string): boolean; resolve(decision: CheckpointDecision, actor?: string): void; steering(actor?: string): boolean };
 }
 
 /** A mistake in how the simulator was asked to act, such as clicking a control that does not exist. */
@@ -363,7 +363,7 @@ export class World {
           verdict => { if (message) this.update(message, { content: settle(text, verdict), components: [] }); },
           () => { if (message) message.checkpoint = undefined; });
         message = this.post(channel, bot.name, { content: session.content, components: [checkpointRow(nonce, session.live) as Row] });
-        message.checkpoint = { nonce, details, resolve: session.resolve, steering: session.steering };
+        message.checkpoint = { nonce, details, mayControl: ask.mayControl, resolve: session.resolve, steering: session.steering };
         return session.decided;
       },
       askApproval: (text, signal, users = false) => {
@@ -413,15 +413,17 @@ export class World {
         if (!message.reactions.includes(emoji)) message.reactions.push(emoji);
         this.emit(`${bot.name} reacted ${emoji} to ${message.id}`);
       },
-      startThread: async title => {
-        const name = `thread-${++this.counters.thread}`;
-        const created: Channel = { id: name, name, kind: 'thread', parent: channel.id };
-        this.channels.set(name, created);
-        this.emit(`# ${name} started from ${message.id}: ${title.slice(0, 90)}`);
-        return { id: created.id, transport: this.transport(created) };
-      },
+      startThread: async title => this.startThread(channel, message, title),
     });
     return message;
+  }
+
+  private startThread(parent: Channel, message: Message, title: string) {
+    const name = `thread-${++this.counters.thread}`;
+    const created: Channel = { id: name, name, kind: 'thread', parent: parent.id };
+    this.channels.set(name, created);
+    this.emit(`# ${name} started from ${message.id}: ${title.slice(0, 90)}`);
+    return { id: created.id, transport: this.transport(created) };
   }
 
   private visible(ref: string, person: Person): Message {
@@ -561,9 +563,10 @@ export class World {
     const checkpoint = message.checkpoint;
     if (!checkpoint) return note('this checkpoint has already moved on.');
     if (action === 'details') return note(checkpointDetailsText(checkpoint.details, MESSAGE_LIMIT));
+    if (checkpoint.mayControl?.(person.id) === false) return note('only teapilot owners can control this checkpoint.');
     if (!this.operators.includes(person.id) && this.handlers?.allowed?.(person.id) !== true) return note('You are not allowed to use teapilot.');
     if (action === 'steer') {
-      checkpoint.steering();
+      checkpoint.steering(person.id);
       const payload = checkpointModal(checkpoint.nonce) as ModalPayload;
       this.check(`the form on ${message.id}`, () => checkModal(payload));
       this.forms.set(person.name, { message, payload });
@@ -739,6 +742,26 @@ ${this.render(this.post(form.message.channel, bot.name, { content: note }, perso
     await new Promise<void>(done => {
       const timer = setTimeout(() => { seen.push('(no response after 15 s)'); done(); }, 15_000);
       const finish = () => { clearTimeout(timer); done(); };
+      const repository = /^\/repo\s+(.+)$/.exec(text.trim())?.[1];
+      if (repository) {
+        handlers.reply({
+          authorId: person.id, authorIsBot: false, authorName: person.name, guildId: channel.kind === 'dm' ? undefined : guildId,
+          channelId: channel.id, parentId: thread?.parent, ownThread: Boolean(thread), mentionsBot: false,
+          id: `sim-repo-${this.counters.message}`, title: '', content: '', repository, oneShot, setup: {}, side: false, yolo: false, attachments: [], answerOnly: false,
+          transport: () => this.transport(channel),
+          startThread: async title => {
+            if (channel.kind !== 'channel' || oneShot) throw new Error('teapilot cannot start a thread here.');
+            const anchor = this.post(channel, bot.name, { content: `<@${person.id}>: ${title}` });
+            seen.push(this.render(anchor));
+            const created = this.startThread(channel, anchor, title);
+            seen.push(`opened #${created.id}`);
+            return created;
+          },
+          respond: async content => { if (content) note(content); finish(); },
+          choose: async () => undefined,
+        });
+        return;
+      }
       handlers.command({
         authorId: person.id, authorIsBot: false, guildId: channel.kind === 'dm' ? undefined : guildId, channelId: channel.id, parentId: thread?.parent,
         ownThread: Boolean(thread), mentionsBot: false, text, oneShot,

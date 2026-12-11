@@ -75,6 +75,19 @@ it('offers explicit low, medium and high choices for Inkling', () => {
   expect(promptSetup(null, 'off', true)).toEqual({});
 });
 
+it('registers /repo everywhere with owner-filtered checkout completion and optional prompt options', () => {
+  const definitions = discordCommands(true);
+  const prompt = definitions.find(command => command.name === 'prompt');
+  const repo = definitions.find(command => command.name === 'repo');
+  if (!prompt || !('options' in prompt)) throw new Error('missing prompt options');
+  const [text, ...settings] = prompt.options!;
+  expect(repo).toMatchObject({
+    integration_types: [0, 1], contexts: [0, 1, 2],
+    options: [{ name: 'repository', required: true, autocomplete: true }, { ...text, required: false }, ...settings],
+  });
+  expect(commandText('repo')).toBeUndefined();
+});
+
 it('offers /convo, /workspace and /new in place of /clear, and /collab as join, leave and fork', () => {
   const find = (name: string) => commandDefinitions.find(command => command.name === name) as Extract<typeof commandDefinitions[number], { options?: unknown }> | undefined;
   expect(find('clear')).toBeUndefined();

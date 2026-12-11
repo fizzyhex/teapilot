@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { basename } from 'node:path';
 import { isAside, proposalRequest } from '../chat.js';
 import { loadConfig, type Config } from '../config.js';
 import { profileAvailable, strataEffortTiers, thinkingFor, usesInkling, usesStrata } from '../routing/execution.js';
-import { repositoryOffered, repositoryPermissions, SessionGrants } from '../execution/grants.js';
+import { repositoryPermissions, SessionGrants } from '../execution/grants.js';
 import { runHost, type HostRequest } from '../host.js';
 import { ShellJobs } from '../execution/jobs.js';
 import { headlessTeachat, openHeadlessTeachat } from '../teachat/session.js';
@@ -35,12 +36,14 @@ import { StatusPresence } from './presence.js';
 import { configureDiscord, discordStatus, removeDiscord } from './setup.js';
 import { readDiscordSettings, type DiscordSettings } from './settings.js';
 import { SkillStore } from '../skills/store.js';
+import { proseCommand } from '../prose.js';
 import { closePage, closePages, previewOpenPage, previewPage } from '../agents/page.js';
 import { encodePagePreview, pagePreviewName } from './page-preview.js';
 import { ExecutionPolicy } from '../execution/policy.js';
 import { locateAgentBrowser } from '../web/agent-browser.js';
 import { lastViewed } from '../web/page/viewed.js';
 import { skillCache } from '../skills/cache.js';
+import { checkoutName, localCheckout, suggestCheckouts, workspaceChoice } from './repositories.js';
 
 export const discordActions = ['setup', 'start', 'status', 'remove'] as const;
 export interface DiscordCommand { directory: string; cwd: string; ui: SetupUI; signal: AbortSignal; funnel?: boolean }
@@ -91,6 +94,25 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   // Operators come from setup; whitelisted users and temporary grants live in the state directory.
   const access = AccessStore.at(stateDir, settings.allowedUserIds, config.policy.permissions);
   const allowed = (id: string) => access.roleOf(id) !== undefined;
+  const owner = (id: string) => access.roleOf(id) === 'operator';
+  const ownerOnly = 'only teapilot owners can control a repo conversation.';
+  const seats = SeatStore.at(stateDir);
+  const catalog = createHash('sha256').update(process.platform === 'win32' ? root.toLowerCase() : root).digest('hex').slice(0, 16);
+  const repoScope = (base: string) => `repo:${catalog}:${base}`;
+  const repoName = (key: string) => key.startsWith('repo:') ? decodeURIComponent(key.slice(key.lastIndexOf(':') + 1)) : undefined;
+  const selectedKey = (base: string) => {
+    const scope = repoScope(base);
+    const name = seats.repository(scope);
+    return name ? `${scope}:${encodeURIComponent(name)}` : base;
+  };
+  const canControl = (key: string, id: string) => !repoName(key) || owner(id);
+  const workingDirectory = async (key: string) => {
+    const name = repoName(key);
+    if (!name) return root;
+    const checkout = await localCheckout(root, name);
+    if (!checkout || checkoutName(root, checkout) !== name) throw new Error('this checkout is unavailable. choose a checkout with /repo.');
+    return checkout;
+  };
   const skillStore = new SkillStore(stateDir, config.skills ?? { enabled: true }, skillCache(config.stateDir));
   const queue = new TurnQueue();
   const conversations = new Map<string, Conversation>();
@@ -110,7 +132,8 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   const grantsFor = (historyKey: string): Promise<SessionGrants> => {
     let grants = sessions.get(historyKey);
     if (!grants) {
-      grants = SessionGrants.create(root, config, settings.startMode, false, grantStore.load(historyKey)).then(created => {
+      grants = workingDirectory(historyKey).then(cwd => SessionGrants.create(cwd, config, settings.startMode, false, grantStore.load(historyKey))).then(created => {
+        if (!repoName(historyKey)) created.withhold(repositoryPermissions);
         created.persist(saved => { try { grantStore.save(historyKey, saved); } catch (error) { log(`${historyKey}: grants not saved: ${error instanceof Error ? error.message : String(error)}`); } });
         return created;
       });
@@ -167,7 +190,11 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
    * steers another's, or with /collab the one everyone there shares. `seats` records which one each person is in.
    */
   const historyKeyOf = (channelId: string, userId: string, seat: Seat) => seat === 'collab' ? `collab:${channelId}` : `reply:${channelId}:${userId}`;
-  const seats = SeatStore.at(stateDir);
+  const seatKey = (channelId: string, userId: string, seat: Seat) => {
+    const solo = historyKeyOf(channelId, userId, 'solo');
+    const key = selectedKey(solo);
+    return key !== solo || seat === 'solo' ? key : historyKeyOf(channelId, userId, seat);
+  };
   /** The latest one-shot work per history; the next waits for it so neither overwrites the other's turns. */
   const tails = new Map<string, Promise<void>>();
   /** One-shot conversations still running, by history, so /stop can reach them. */
@@ -253,16 +280,20 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const existing = conversations.get(key);
     if (existing?.active) return existing;
     // A side question reads the history's access as it is, and its own requests never outlast it.
-    const authorization = key.startsWith('btw:') ? await SessionGrants.create(root, config, settings.startMode, false, grantStore.load(historyKey)) : await grantsFor(historyKey);
+    const authorization = key.startsWith('btw:') ? await SessionGrants.create(await workingDirectory(historyKey), config, settings.startMode, false, grantStore.load(historyKey)) : await grantsFor(historyKey);
+    const opened = conversations.get(key);
+    if (opened?.active) return opened;
+    const repository = !!repoName(historyKey);
+    if (!repository) authorization.withhold(repositoryPermissions);
     let jobs = shellJobs.get(historyKey);
     if (!jobs && !key.startsWith('btw:')) {
       jobs = new ShellJobs(30 * 60_000);
       shellJobs.set(historyKey, jobs);
     }
     const conversation = new Conversation({
-      key, transport, queue, redact, log, access, files, sandbox, shellJobs: jobs,
+      key, transport, queue, redact, log, access, files, sandbox, shellJobs: jobs, repository,
       once: oneShot,
-      request: { prompt: '', cwd: root, mode: setup.mode ?? settings.startMode, tier: setup.tier, authorization, signal: timeLimited ? AbortSignal.any([signal, AbortSignal.timeout(interactionLifetimeMs)]) : signal,
+      request: { prompt: '', cwd: authorization.root, mode: setup.mode ?? (repository ? 'code' : settings.startMode), tier: setup.tier, authorization, signal: timeLimited ? AbortSignal.any([signal, AbortSignal.timeout(interactionLifetimeMs)]) : signal,
         // A conversation picks up where it was before a restart, or where the last one-shot in its history left off.
         history: histories.load(historyKey) },
       onHistory: history => { if (!history.length) void clearScratch(historyKey); try { histories.save(historyKey, history); } catch (error) { log(`${historyKey}: history not saved: ${error instanceof Error ? error.message : String(error)}`); } },
@@ -314,21 +345,22 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   const handle = async (message: GatewayMessage): Promise<void> => {
     const target = route(message, settings, allowed);
     if (!target) return;
+    let key = selectedKey(target.key);
+    if (!canControl(key, message.authorId)) return;
     access.rememberName(message.authorId, message.authorName);
     if (!message.content && !message.attachments.length) { await message.transport().send('teapilot reads text messages and attachments only.'); return; }
     // A plan or RFC request with an idea gets a light bulb, so it is clear the message was taken as one; a missing reaction permission is not worth failing over.
     if (proposalRequest(message.content)?.idea) await message.react('💡').catch(error => log(`Discord: could not react: ${error instanceof Error ? error.message : String(error)}`));
     if (isAside(message.content)) {
       // A message cannot be answered privately, so the answer is public, as a reply to it; a mention in a channel is answered in place, without a thread.
-      const historyKey = target.kind === 'new-thread' ? undefined : target.key;
+      const historyKey = target.kind === 'new-thread' ? undefined : key;
       const notes = message.attachments.length && historyKey ? await receive(historyKey, message, config.policy.limits.maxPromptChars - message.content.length - 1500) : '';
       await side(historyKey, [message.content, notes].filter(Boolean).join('\n\n'), message.replyTransport(), message.channelId, { sender: message.authorId, senderName: message.authorName });
       return;
     }
     // A running conversation already holds its earlier turns, so only a new one needs the reply chain.
-    const chain = target.kind === 'new-thread' || !conversations.get(target.key)?.active ? await message.replyChain() : undefined;
+    const chain = !repoName(key) && (target.kind === 'new-thread' || !conversations.get(key)?.active) ? await message.replyChain() : undefined;
     let prompt = chain && (chain.messages.length || chain.truncated) ? quoteMessage({ author: message.authorName, text: message.content }, chain) : message.content;
-    let key = target.key;
     let channelId = message.channelId;
     let transport: DiscordTransport;
     if (target.kind === 'new-thread') {
@@ -341,7 +373,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       prompt = [prompt, notes].filter(Boolean).join('\n\n');
     }
     log(`${key} @${message.authorName}: ${message.content.split('\n')[0]!.slice(0, 80)}`);
-    (await open(key, transport, { channelId })).push(prompt, { sender: message.authorId, senderName: message.authorName, queueNotice: () => message.replyTransport().queueNotice });
+    (await open(key, transport, { channelId, setup: seats.setup(key) })).push(prompt, { sender: message.authorId, senderName: message.authorName, queueNotice: () => message.replyTransport().queueNotice });
   };
   /** Offers to clear a workspace the conversation kept, after /convo clear. */
   const offerClearFiles = async (command: GatewayCommand, workspace: string, done: string) => {
@@ -432,19 +464,31 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   const grantPanelFor = async (historyKey: string): Promise<GrantPanel> => {
     const grants = await grantsFor(historyKey);
     const live = () => [conversations.get(historyKey), runningOneShots.get(historyKey)].find(conversation => conversation?.active)?.grantPanel();
-    // Idle, nothing has narrowed it for a turn, so withhold what the next turn would: a workspace keeps repository access out of all but Code mode.
-    if (!live()) grants.withhold(await repositoryOffered(root, seats.setup(historyKey).mode ?? settings.startMode) ? [] : repositoryPermissions);
+    // Idle, use the same permission ceiling the next turn gets.
+    if (!live()) grants.withhold(repoName(historyKey) && (seats.setup(historyKey).mode ?? 'code') === 'code' ? [] : repositoryPermissions);
     const idle = grantControls({ grants, access, key: historyKey, log, signal });
-    return { state: () => grants.offered(), press: (permission, userId) => (live() ?? idle).press(permission, userId) };
+    return { state: () => grants.offered(), press: async (permission, userId) => canControl(historyKey, userId) ? (live() ?? idle).press(permission, userId) : ownerOnly };
   };
 
   const handleCommand = async (command: GatewayCommand): Promise<void> => {
     if (command.authorIsBot || !allowed(command.authorId)) { await command.respond('You are not allowed to use teapilot here.'); return; }
+    if (/^\/prose(?:\s|$)/.test(command.text)) {
+      if (access.roleOf(command.authorId) !== 'operator') { await command.respond('only teapilot operators can manage prose mode.'); return; }
+      try { await command.respond(proseCommand(config.stateDir, command.text.slice('/prose'.length).trim())); }
+      catch (error) { await command.respond(error instanceof Error ? error.message : String(error)); }
+      return;
+    }
     const target = route(command, settings, allowed);
     // Seats hold where teapilot answers through the interaction, and /reply, /prompt keep a conversation per seat there.
     const seat = seats.seat(command.channelId, command.authorId);
-    if (command.text.startsWith('/collab')) { await handleCollab(command, seat); return; }
-    const key = seat ? historyKeyOf(command.channelId, command.authorId, seat) : target?.key || undefined;
+    const key = seat ? seatKey(command.channelId, command.authorId, seat) : target?.key && selectedKey(target.key);
+    if (key && !canControl(key, command.authorId)) { await command.respond(ownerOnly); return; }
+    const shared = seat === 'collab' && key && !repoName(key);
+    if (command.text.startsWith('/collab')) {
+      if (key && repoName(key)) { await command.respond('switch to the workspace with /repo first.'); return; }
+      await handleCollab(command, seat);
+      return;
+    }
     if (command.text === '/tasks') {
       const tasks = key ? shellJobs.get(key)?.list(redact) : undefined;
       for (const part of chunk(tasks ?? 'no background commands.')) await command.respond(part);
@@ -474,13 +518,13 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       else await command.grants(await grantPanelFor(key));
       return;
     }
-    const conversation = target && conversations.get(target.key);
-    if (target && conversation?.active) {
-      log(`${target.key}: ${command.text}`);
+    const conversation = key && conversations.get(key);
+    if (key && conversation && conversation.active) {
+      log(`${key}: ${command.text}`);
       // /convo clear is answered privately, with a button to clear the workspace too.
       const clearing = command.text === '/convo clear';
       conversation.push(command.text, { sender: command.authorId, quiet: clearing });
-      if (clearing) await offerClearFiles(command, target.key, 'Cleared the conversation.');
+      if (clearing) await offerClearFiles(command, key, 'Cleared the conversation.');
       else await command.respond();
       return;
     }
@@ -502,7 +546,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     };
     if (command.text === '/convo clear' || command.text === '/new') {
       const withFiles = command.text === '/new';
-      if (seat === 'collab') {
+      if (shared) {
         const click = await confirmShared(command, withFiles ? 'the conversation and its workspace' : 'the conversation');
         if (!click) return;
         await clear(withFiles);
@@ -515,7 +559,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
       return;
     }
     if (command.text.startsWith('/workspace')) {
-      if (command.text === '/workspace clear' && seat === 'collab') {
+      if (command.text === '/workspace clear' && shared) {
         const click = await confirmShared(command, 'the workspace');
         if (!click) return;
         await click.settle((await workspaceCommand(storeControls(files, () => key), command.text))!);
@@ -526,13 +570,18 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     }
     await command.respond('no active conversation here. send a message to start one.');
   };
-  /** Folders for /workspace tree and sets or skills for /skills, for Discord to offer as they are typed. */
+  /** Discord autocomplete for checkouts, workspace folders and skills. */
   const handleComplete = async (completion: GatewayCompletion): Promise<void> => {
+    if (completion.text === '/repo') {
+      await completion.respond(!completion.authorIsBot && owner(completion.authorId) ? await suggestCheckouts(root, completion.typed) : []);
+      return;
+    }
     const skills = /^\/skills (\S+)$/.exec(completion.text);
     if (!(skills || completion.text === '/workspace tree') || completion.authorIsBot || !allowed(completion.authorId)) { await completion.respond([]); return; }
     const target = route(completion, settings, allowed);
     const seat = seats.seat(completion.channelId, completion.authorId);
-    const key = seat ? historyKeyOf(completion.channelId, completion.authorId, seat) : target?.key || undefined;
+    const key = seat ? seatKey(completion.channelId, completion.authorId, seat) : target?.key && selectedKey(target.key);
+    if (key && !canControl(key, completion.authorId)) { await completion.respond([]); return; }
     if (skills) {
       const caller = { conversation: key, userId: completion.authorId, operator: access.roleOf(completion.authorId) === 'operator' };
       await completion.respond(await skillStore.suggest(skills[1]!, completion.typed, caller, signal).catch(() => []));
@@ -544,7 +593,23 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   const handleReply = async (reply: GatewayReply): Promise<void> => {
     const target = routeReply(reply, settings, allowed);
     if (!target) { await reply.respond('You are not allowed to use teapilot here.'); return; }
-    if (!reply.content) { await reply.respond('teapilot reads text messages only.'); return; }
+    const requestedRepo = reply.repository?.trim();
+    const openingRepo = requestedRepo !== undefined;
+    if (openingRepo && !owner(reply.authorId)) { await reply.respond(ownerOnly); return; }
+    const seat = reply.oneShot ? seats.seat(reply.channelId, reply.authorId) ?? 'solo' : undefined;
+    let historyKey = seat ? seatKey(reply.channelId, reply.authorId, seat) : selectedKey(target.key);
+    if (!canControl(historyKey, reply.authorId)) { await reply.respond(ownerOnly); return; }
+    let repository: string | undefined;
+    if (requestedRepo !== undefined && requestedRepo !== workspaceChoice) {
+      const checkout = await localCheckout(root, requestedRepo);
+      if (!checkout) { await reply.respond('choose a local git checkout from /repo autocomplete, or enter its path relative to the repo directory.'); return; }
+      repository = checkoutName(root, checkout);
+    }
+    const hasPrompt = !!reply.content || (openingRepo && reply.attachments.length > 0);
+    if (!hasPrompt && !openingRepo) { await reply.respond('teapilot reads text messages only.'); return; }
+    const label = repository === '.' ? basename(root) || '.' : repository;
+    const title = label ? `repo · ${label}` : 'workspace';
+    const ready = label ? `opened repo \`${label.replaceAll('\`', '')}\`.` : 'opened the workspace conversation.';
     /** The prompt with notes on the files that came with it, which are kept in the conversation's workspace. */
     const prompt = async (workspace: string) => reply.attachments.length
       ? [reply.content, await receive(workspace, reply, config.policy.limits.maxPromptChars - reply.content.length - 1500)].filter(Boolean).join('\n\n')
@@ -552,27 +617,30 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     const from = { answerOnly: reply.answerOnly, sender: reply.authorId, senderName: reply.authorName, yolo: reply.yolo };
     if (reply.side) {
       // Answered privately through the interaction, from whichever conversation the asker is in here; seats stay as they are.
-      const seat = reply.oneShot ? seats.seat(reply.channelId, reply.authorId) : undefined;
-      const historyKey = reply.oneShot ? seat && historyKeyOf(reply.channelId, reply.authorId, seat) : target.kind === 'new-thread' ? undefined : target.key;
+      const context = !reply.oneShot || seats.seat(reply.channelId, reply.authorId) ? historyKey || undefined : undefined;
       await reply.respond();
-      await side(historyKey, historyKey ? await prompt(historyKey) : reply.content, reply.transport(), reply.channelId, { sender: reply.authorId, senderName: reply.authorName });
+      await side(context, context ? await prompt(context) : reply.content, reply.transport(), reply.channelId, { sender: reply.authorId, senderName: reply.authorName });
       return;
     }
-    if (reply.oneShot) {
-      // /collab join and leave choose where prompts go; without a seat, it is this person's own conversation.
-      const seat: Seat = seats.seat(reply.channelId, reply.authorId) ?? 'solo';
-      await reply.respond();
-      const transport = reply.transport();
-      seats.sit(reply.channelId, reply.authorId, seat);
-      const historyKey = historyKeyOf(reply.channelId, reply.authorId, seat);
+    if (seat) {
+      if (!seats.seat(reply.channelId, reply.authorId)) seats.sit(reply.channelId, reply.authorId, seat);
+      if (openingRepo) {
+        const solo = historyKeyOf(reply.channelId, reply.authorId, 'solo');
+        seats.selectRepository(repoScope(solo), repository);
+        historyKey = seatKey(reply.channelId, reply.authorId, seat);
+      }
       const setup = seats.remember(historyKey, reply.setup);
+      const acknowledged = reply.respond(hasPrompt ? undefined : ready);
+      if (!hasPrompt) { await acknowledged; return; }
+      void acknowledged.catch(() => undefined);
       const key = `reply:${reply.id}`;
       log(`${historyKey} @${reply.authorName} (reply): ${reply.title.split('\n')[0]!.slice(0, 80)}`);
       // A one-shot's apps and files live under its history, so later one-shots there still have them.
-      const content = await prompt(historyKey);
       await enqueue(historyKey, async () => {
+        await acknowledged;
+        const content = await prompt(historyKey);
         // A one-shot stops after one input, so the chosen mode and tier go in when it opens rather than as commands.
-        const conversation = await open(key, transport, { channelId: reply.channelId, oneShot: true, setup, historyKey });
+        const conversation = await open(key, reply.transport(), { channelId: reply.channelId, oneShot: true, setup, historyKey });
         runningOneShots.set(historyKey, conversation);
         conversation.push(content, from);
         try { await conversation.done; }
@@ -585,23 +653,27 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
     let transport: DiscordTransport;
     if (target.kind === 'new-thread') {
       try {
-        const thread = await reply.startThread(reply.title);
+        const thread = await reply.startThread(openingRepo ? title : reply.title);
         key = `thread:${thread.id}`; transport = thread.transport; channelId = thread.id;
       } catch (error) {
         await reply.respond(`teapilot could not start a thread here: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
     } else transport = reply.transport();
-    await reply.respond();
+    if (openingRepo) seats.selectRepository(repoScope(key), repository);
+    historyKey = selectedKey(key);
+    const setup = openingRepo || repoName(historyKey) ? seats.remember(historyKey, reply.setup) : reply.setup;
+    await reply.respond(hasPrompt || target.kind === 'new-thread' ? undefined : ready);
     log(`${key} @${reply.authorName} (reply): ${reply.title.split('\n')[0]!.slice(0, 80)}`);
     // A new conversation starts with the chosen mode and tier; one already running switches to them first.
-    const running = conversations.get(key)?.active;
-    const content = await prompt(key);
-    const conversation = await open(key, transport, { channelId, setup: reply.setup });
+    const running = conversations.get(historyKey)?.active;
+    if (!hasPrompt && !running) return;
+    const content = hasPrompt ? await prompt(historyKey) : '';
+    const conversation = await open(historyKey, transport, { channelId, setup });
     // Switching to Code mode asks for access, which yolo approves as well.
     const commands = running ? setupCommands(reply.setup) : [];
     for (const command of commands) conversation.push(command, { sender: reply.authorId, senderName: reply.authorName, yolo: reply.yolo });
-    conversation.push(content, { ...from, queueNotice: commands.length ? undefined : () => transport.queueNotice });
+    if (hasPrompt) conversation.push(content, { ...from, queueNotice: commands.length ? undefined : () => transport.queueNotice });
   };
   const failed = (what: string) => (error: unknown) => log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`);
   const gateway = await connect(settings, {
@@ -642,7 +714,7 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
 
   access.lookup = gateway.username;
   log(`Connected as ${gateway.botName}. Listening to ${settings.allowedUserIds.length} operator(s) and ${access.list().users.length} user(s) in DMs${settings.channelIds.length ? ` and ${settings.channelIds.length === 1 ? 'channel' : 'channels'} ${settings.channelIds.join(', ')}` : ''}.`);
-  log(`Repository root: ${root}. Sessions start in ${settings.startMode} mode. Press Ctrl+C to stop.`);
+  log(`Repo directory: ${root}. Workspace sessions start in ${settings.startMode} mode. Press Ctrl+C to stop.`);
   if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
   log('Stopping: pending approvals are denied.');
   presence.close();

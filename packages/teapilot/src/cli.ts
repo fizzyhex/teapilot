@@ -21,6 +21,7 @@ import { isMode, SessionGrants } from './execution/grants.js';
 import { randomUUID } from 'node:crypto';
 import { SkillStore } from './skills/store.js';
 import { skillCache } from './skills/cache.js';
+import { proseCommand } from './prose.js';
 
 const help = `teapilot!
 
@@ -33,6 +34,7 @@ teapilot doctor [--live]
 teapilot search status|start|stop|remove
 teapilot runtime status|start|stop   (the model server TeaPilot installed, e.g. after a restart)
 teapilot skills list|enable|disable|add|remove|update|offline|reset [set[::skill]]
+teapilot prose status|on|off
 teapilot discord setup|start|status|remove   (start: --no-funnel for local-only browser play)
 teapilot teachat   (browse the agents' chatroom)
 teapilot bridge host [port] [--ts] [--token]   (share this computer's teapilot over your tailnet)
@@ -57,7 +59,7 @@ async function main(): Promise<void> {
   if (values.help) { console.log(help); return; }
   const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error('TeaPilot requires Node >=22.19.0.');
-  const command = ['setup', 'doctor', 'ask', 'chat', 'code', 'serve', 'search', 'runtime', 'discord', 'bridge', 'teachat', 'skills'].includes(positionals[0] ?? '') ? positionals.shift() : undefined;
+  const command = ['setup', 'doctor', 'ask', 'chat', 'code', 'serve', 'search', 'runtime', 'discord', 'bridge', 'teachat', 'skills', 'prose'].includes(positionals[0] ?? '') ? positionals.shift() : undefined;
   if (command === 'serve') { if (!values.stdio) throw new Error('serve requires --stdio'); await serve(); return; }
   if (command === 'teachat') {
     if (positionals.length) throw new Error('Use teapilot teachat.');
@@ -137,6 +139,10 @@ async function main(): Promise<void> {
       presentation.approval(redact(`${approval.summary}\n${approval.details ?? ''}`));
       return await ui.confirm('Approve this action?', approval.signal);
     };
+    if (command === 'prose') {
+      console.log(proseCommand(config.stateDir, positionals.join(' ')));
+      return;
+    }
     const skillStore = new SkillStore(config.stateDir, config.skills ?? { enabled: true });
     if (command === 'skills') {
       console.log(redact(await skillStore.command(positionals.join(' '), { operator: true }, controller.signal)));

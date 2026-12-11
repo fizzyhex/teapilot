@@ -151,7 +151,7 @@ it('the tabbed screen edits channel and operator lists and saves only on request
   await drive.key(/^Repository\nChoose/, 'left');
   await drive.answer(/^Channels/, '1');
   await drive.answer(/^Repository\nChoose/, '2');
-  await drive.answer(/Repository root/, '');
+  await drive.answer(/Git checkout or folder containing checkouts/, '');
   await drive.answer(/^Repository\nChoose/, '1');
   expect(await p.env()).not.toHaveProperty('DISCORD_BOT_TOKEN');
   await drive.answer(/^Save these Discord settings/, '1');

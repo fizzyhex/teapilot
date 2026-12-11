@@ -15,6 +15,8 @@ const fileSchema = z.object({
   seats: z.record(z.string(), z.enum(['solo', 'collab'])),
   /** The mode and tier last chosen for each history, reused when a later /prompt or /collab leaves them out. */
   setups: z.record(z.string(), z.object({ mode: z.enum(modes).optional(), tier: z.enum(tierPreferences).optional() }).strict()),
+  /** The selected checkout for each channel or personal seat, scoped to the configured catalog. */
+  repositories: z.record(z.string(), z.string()).default({}),
 });
 type Data = z.infer<typeof fileSchema>;
 
@@ -31,7 +33,7 @@ export class SeatStore {
   private load(): Data {
     if (this.data) return this.data;
     try { this.data = fileSchema.parse(JSON.parse(readFileSync(this.file, 'utf8'))); }
-    catch { this.data = { seats: {}, setups: {} }; }
+    catch { this.data = { seats: {}, setups: {}, repositories: {} }; }
     return this.data;
   }
 
@@ -57,6 +59,14 @@ export class SeatStore {
   }
 
   setup(historyKey: string): PromptSetup { return this.load().setups[historyKey] ?? {}; }
+
+  repository(key: string): string | undefined { return this.load().repositories[key]; }
+
+  selectRepository(key: string, repository: string | undefined): void {
+    const repositories = this.load().repositories;
+    if (repository) repositories[key] = repository; else delete repositories[key];
+    this.save();
+  }
 
   /** Merges `setup` into what `historyKey` had, or forgets it when `setup` is undefined. */
   remember(historyKey: string, setup: PromptSetup | undefined): PromptSetup {
