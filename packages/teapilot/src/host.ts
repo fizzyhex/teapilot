@@ -21,7 +21,7 @@ import { checkSearch, searchRepair } from './search.js';
 import { repositoryPermissions, sideReadable, withPrerequisites, workloadFor, type Mode, type SessionGrants, type Permission } from './execution/grants.js';
 import { capabilityPlanner, conversationQuestions, playQuestion, readCasual, readPlayGrant, readRoutingPlan, readWebAutoGrant, teachatIdentityQuestion, readTeachatIdentity, type TeachatIdentityAnswer, type WebBasis } from './routing/intent.js';
 import { markWork } from './teachat/busy.js';
-import { directTier, effectiveProfile, inklingEffortTiers, modelFor, profileFor, thinkingFor, tierOrder, usesInkling } from './routing/execution.js';
+import { defaultThinkingTier, directTier, effectiveProfile, modelFor, profileFor, thinkingFor, tierOrder } from './routing/execution.js';
 import { WebController } from './web/controller.js';
 import { RequestRecovery } from './agents/recovery.js';
 import { holdPage } from './agents/page.js';
@@ -271,7 +271,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     // All abort exits use the same acknowledgement, including stops between attempts.
     if (status === 'cancelled') text = incomplete({ ...previous, success: false, text: previous?.text ?? '', turns: 0, toolCalls: 0, stopped: 'cancelled', check });
     dependencies.onActivity?.({ kind: 'waiting', label: 'Finalising request...' });
-    const result = { requestId, success, status, ...(previous?.steps?.length ? { steps: redactSteps(previous.steps, telemetry.redact.bind(telemetry)) } : {}), text: telemetry.redact((searchUnverified && success ? 'Web search was unavailable. This answer is unverified against current sources.\n\n' : '') + text), capability: selected, tier: selected?.split('.')[1] as Tier | undefined, spentUsd: budget.spent().request, receipts, attempts, check, models, ...(teachatIdentity && { teachatIdentity }), ...(casual && { casual }),
+    const result = { requestId, success, status, ...(previous?.steps?.length ? { steps: redactSteps(previous.steps, telemetry.redact.bind(telemetry)) } : {}), text: telemetry.redact((searchUnverified && success ? '-# note: web search is down.\n\n' : '') + text), capability: selected, tier: selected?.split('.')[1] as Tier | undefined, spentUsd: budget.spent().request, receipts, attempts, check, models, ...(teachatIdentity && { teachatIdentity }), ...(casual && { casual }),
       ...(!success && interruption ? { interruption: { ...interruption,
         edits: interruption.edits.map(edit => ({ ...edit, path: telemetry.redact(edit.path) })),
         advice: interruption.advice && telemetry.redact(interruption.advice), detail: interruption.detail && telemetry.redact(interruption.detail),
@@ -318,7 +318,7 @@ export async function runHost(config: Config, request: HostRequest, dependencies
     let scope: { workload: Workload; tier: Tier } | undefined;
     const basePrompt = conversation.current;
     const explicitTier = request.tier === 'auto' ? undefined : request.tier;
-    const defaultTier = usesInkling(config) ? inklingEffortTiers.medium : undefined;
+    const defaultTier = defaultThinkingTier(config);
     for (let index = 0; index <= config.policy.escalation.maxEscalations; index++) {
       if (request.signal?.aborted) return await finish(false, 'cancelled', 'Request cancelled.');
       const candidates = capabilities(config, budget, localOnline, scope, { physicalOnline, explicitTier, relatedLock: request.relatedTier });

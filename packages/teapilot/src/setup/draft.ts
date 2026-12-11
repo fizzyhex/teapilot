@@ -116,14 +116,21 @@ export interface ModelSource { id: string; label: string; driver?: RuntimeDriver
  * on this machine is still listed, with the reason.
  */
 export async function modelSources(runtimes: Runtimes, signal: AbortSignal): Promise<ModelSource[]> {
-  const managed = async (driver: RuntimeDriver): Promise<ModelSource> => {
+  const runtimeSource = async (driver: RuntimeDriver): Promise<ModelSource> => {
     const suitability = await driver.suitability(signal);
     return suitability.suitable
       ? { id: driver.id, label: driver.label, driver, summary: [`${driver.label}: ${suitability.summary}`, ...suitability.notes ?? []] }
       : { id: driver.id, label: `${driver.label} · unavailable`, driver, unavailable: suitability.reason, summary: [`${driver.label} is not available on this computer: ${suitability.reason}`] };
   };
-  const drivers = [runtimes.nvidia, runtimes.inkling].filter((driver): driver is RuntimeDriver => driver !== undefined);
-  return [await managed(runtimes.ollama), { id: 'endpoint', label: endpointLabel }, ...await Promise.all(drivers.map(managed))];
+  const drivers = [runtimes.ollama, runtimes.nvidia, runtimes.inkling].filter((driver): driver is RuntimeDriver => driver !== undefined);
+  const [ollama, ...managed] = await Promise.all(drivers.map(runtimeSource));
+  const sources = [ollama!, { id: 'endpoint', label: endpointLabel }, ...managed];
+  if (runtimes.strata) {
+    const strata = await runtimeSource(runtimes.strata);
+    if (strata.unavailable) sources.push(strata);
+    else sources.unshift(strata);
+  }
+  return sources;
 }
 
 /** Resolve secrets, validate, and enable exactly the given roles. */

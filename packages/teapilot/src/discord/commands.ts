@@ -46,6 +46,8 @@ const choice = (name: string, description: string, values: readonly string[]): C
 export const promptAttachments = 4;
 export const attachmentOption = (index: number) => `attachment${index + 1}`;
 const defaultEffortTiers = { off: reasoningTier.off, low: reasoningTier.low, medium: reasoningTier.medium };
+export type PromptEfforts = boolean | Record<string, TierPreference>;
+const effortTiers = (efforts: PromptEfforts) => typeof efforts === 'boolean' ? (efforts ? inklingEffortTiers : defaultEffortTiers) : efforts;
 const promptOptions = (effortTiers: Record<string, TierPreference> = defaultEffortTiers): Option[] => [
   { type: 3, name: 'prompt', description: 'What to ask teapilot', required: true },
   optional('mode', 'Session mode for this and later turns', modes),
@@ -118,9 +120,9 @@ export const commandDefinitions: CommandDefinition[] = [
   { name: 'help', description: 'Show teapilot commands' },
 ];
 
-export function discordCommands(inkling: boolean): CommandDefinition[] {
-  return inkling ? commandDefinitions.map(command => command.name === promptCommand
-    ? { ...command, options: promptOptions(inklingEffortTiers) } : command) : commandDefinitions;
+export function discordCommands(efforts: PromptEfforts): CommandDefinition[] {
+  return efforts ? commandDefinitions.map(command => command.name === promptCommand
+    ? { ...command, options: promptOptions(effortTiers(efforts)) } : command) : commandDefinitions;
 }
 
 /** Server-install only, for when Discord rejects user-install registration because the portal has it disabled. */
@@ -148,8 +150,8 @@ export function commandText(name: string, subcommandName?: string | null, argume
 /** The mode and tier /prompt asks for; either is left out when not chosen or not recognised. */
 export interface PromptSetup { mode?: Mode; tier?: TierPreference }
 
-export function promptSetup(mode?: string | null, reasoning?: string | null, inkling = false): PromptSetup {
-  const efforts: Record<string, TierPreference> = inkling ? inklingEffortTiers : defaultEffortTiers;
+export function promptSetup(mode?: string | null, reasoning?: string | null, choices: PromptEfforts = false): PromptSetup {
+  const efforts: Record<string, TierPreference> = effortTiers(choices);
   const tier = reasoning && Object.hasOwn(efforts, reasoning) ? efforts[reasoning] : undefined;
   return {
     ...(modes.includes(mode as Mode) ? { mode: mode as Mode } : {}),

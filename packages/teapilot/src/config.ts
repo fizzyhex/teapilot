@@ -165,6 +165,9 @@ function legacyCloudEnabled(raw: Record<string, unknown>, env: NodeJS.ProcessEnv
 export const ollamaReasoning: ReasoningProtocol = { type: 'reasoning_effort', values: { off: 'none', low: 'low', medium: 'medium', xhigh: 'xhigh' } };
 export const inklingModelId = 'inkling-2-mini-uncensored-q5km';
 export const isInkling = (model: Pick<ModelConfig, 'id' | 'provider'>): boolean => model.provider === 'llamacpp' && model.id === inklingModelId;
+export const strataModelId = 'qwen4-35b-a3b-gsq-rco-iq3xxs';
+export const isStrataModelId = (id: string): boolean => [strataModelId, `${strataModelId}-uncensored`].includes(id.replace('iq3_xxs', 'iq3xxs'));
+export const isStrataQwen = (model: Pick<ModelConfig, 'id' | 'provider'>): boolean => model.provider === 'strata' && isStrataModelId(model.id);
 export const inklingReasoning = {
   type: 'chat_template_kwargs',
   values: {

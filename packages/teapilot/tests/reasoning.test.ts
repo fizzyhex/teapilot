@@ -2,12 +2,13 @@ import { afterEach, expect, it } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { inklingModelId, inklingReasoning, loadConfig, ollamaReasoning, type Config, type ModelConfig } from '../src/config.js';
+import { inklingModelId, inklingReasoning, loadConfig, ollamaReasoning, strataModelId, type Config, type ModelConfig } from '../src/config.js';
 import { liveCheck } from '../src/diagnostics.js';
 import { runHost } from '../src/host.js';
 import { inferenceSchema, runInference } from '../src/integration/inference.js';
 import { profileAvailable } from '../src/routing/execution.js';
-import { applyReports, candidates } from '../src/setup/draft.js';
+import { applyProvisioned, applyReports, candidates, finishModels } from '../src/setup/draft.js';
+import { endpointDriver } from '../src/runtime/endpoint.js';
 import { completion, fixture, jev, mockServer, type Handler } from './helpers.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -74,6 +75,42 @@ it('sends each reasoning level its own sampling, falling back to the model tempe
   ]);
   // Sampling never replaces the reasoning request.
   expect(bodies.map(body => body.reasoning_effort)).toEqual(['none', 'none', 'low', 'medium']);
+});
+
+it('provisions the running Strata alias and sends each tier its native thinking switches', async () => {
+  const alias = `${strataModelId}-uncensored`;
+  const efforts: unknown[] = [];
+  const f = await local((body, request, response) => {
+    if (request.url === '/v1/models') {
+      response.end(JSON.stringify({ data: [{ id: alias, limit: { context: 262144 } }] }));
+      return;
+    }
+    if (request.url === `/props?model=${alias}`) {
+      response.end(JSON.stringify({ default_generation_settings: { n_ctx: 131072 }, total_slots: 1, modalities: { vision: true } }));
+      return;
+    }
+    expect(body.model).toBe(alias);
+    expect(body.reasoning_effort).toBeUndefined();
+    efforts.push(body.chat_template_kwargs);
+    completion(response, { text: 'done' });
+  });
+  const { config } = f;
+  const driver = endpointDriver({ baseUrl: config.models.capable.baseUrl, id: strataModelId, contextTokens: 262144 });
+  const provisioned = await driver.provision({ ui: {} as never, signal: AbortSignal.timeout(5000) });
+  const { roles } = applyProvisioned(config, {}, driver, provisioned);
+  finishModels(config, {}, roles);
+  expect(roles).toEqual(['fast', 'capable']);
+  expect(config.models.capable).toMatchObject({ contextTokens: 131072, concurrency: 1, vision: true });
+  config.models.capable.reasoningEfforts = ['off', 'low', 'high', 'xhigh'];
+  for (const tier of ['fast', 'reasoning', 'auto', 'deep'] as const) {
+    await runInference(config, inferenceSchema.parse({ model: tier, messages: [{ role: 'user', content: [{ type: 'text', text: 'reply' }] }] }), { approve: async () => true });
+  }
+  expect(efforts).toEqual([
+    { enable_thinking: false },
+    { enable_thinking: true, reasoning_effort: 'low' },
+    { enable_thinking: true, reasoning_effort: 'high' },
+    { enable_thinking: true, reasoning_effort: 'xhigh' },
+  ]);
 });
 
 it('loads saved configurations without a protocol with unchanged behaviour', async () => {

@@ -1,3 +1,5 @@
+import { isStrataModelId } from '../config.js';
+import { strataDriver } from './strata.js';
 import type { RuntimeDriver } from './types.js';
 
 export interface Endpoint { baseUrl: string; id: string; contextTokens: number; key?: string }
@@ -9,6 +11,7 @@ export const endpointLabel = 'An existing local OpenAI-compatible endpoint';
  * started or stopped, and whether it works is left to the endpoint and live checks.
  */
 export function endpointDriver(endpoint: Endpoint): RuntimeDriver {
+  if (isStrataModelId(endpoint.id)) return strataDriver(endpoint.baseUrl, endpoint.key, endpoint.id, endpoint.contextTokens);
   return {
     id: 'endpoint', label: endpointLabel, ownership: 'unmanaged',
     async suitability() { return { suitable: true, summary: `Connects to ${endpoint.baseUrl}.` }; },

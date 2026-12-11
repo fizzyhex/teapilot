@@ -8,7 +8,7 @@ import { budgetedJev, guardedStream, piModel, type InferenceState } from '../inf
 import { callCeiling, lockState, SpendGovernor } from '../inference/budget.js';
 import { markWork } from '../teachat/busy.js';
 import { assessCandidate } from '../routing/selection.js';
-import { directTier, effectiveProfile, inklingEffortTiers, modelFor, profileAvailable, thinkingFor, usesInkling } from '../routing/execution.js';
+import { defaultThinkingTier, directTier, effectiveProfile, modelFor, profileAvailable, thinkingFor } from '../routing/execution.js';
 import { Telemetry } from '../telemetry/outcome.js';
 import type { HostDependencies } from '../host.js';
 import { StreamRedactor } from './events.js';
@@ -87,8 +87,7 @@ export async function runInference(config: Config, request: InferenceRequest, de
     for (let attempt = 0; attempt <= config.policy.escalation.maxEscalations; attempt++) {
       signal?.throwIfAborted();
       const routingCost = request.model === 'auto' && config.routingMode !== 'direct' ? config.router.maxCallUsd : 0;
-      const preferredInklingTier = attempt === 0 && usesInkling(config) ? inklingEffortTiers.medium : undefined;
-      const selectedTier = request.model === 'auto' ? preferredInklingTier : request.model;
+      const selectedTier = request.model === 'auto' ? (attempt === 0 ? defaultThinkingTier(config) : undefined) : request.model;
       const candidates = tiers.map(tier => {
         const spec = modelFor(config, tier); const profile = effectiveProfile(config, tier);
         const size = Buffer.byteLength(JSON.stringify(inferenceContext(request, config, tier))) + 4096;

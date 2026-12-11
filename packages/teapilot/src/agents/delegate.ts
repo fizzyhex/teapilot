@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { Type } from '@earendil-works/pi-ai';
 import type { Config, Tier } from '../config.js';
-import { profileFor, reasoningTier, thinkingFor, type ThinkingLevel } from '../routing/execution.js';
+import { capableReasoningTier, profileFor, thinkingFor, type ThinkingLevel } from '../routing/execution.js';
 import type { AttemptInput, AttemptResult } from './run.js';
 import { instructor } from '../workspace/task.js';
 import type { RequestAllowance } from './allowance.js';
@@ -55,7 +55,7 @@ export function juniorProfile(config: Config, parent: Tier, type: JuniorType): {
   const wanted = config.policy.juniors?.[type];
   if (!wanted?.model && !wanted?.thinking) return { tier: parent };
   const physical = wanted.model ?? profileFor(parent).model;
-  const tier: Tier = physical === 'fast' ? 'fast' : wanted.thinking ? reasoningTier[wanted.thinking] : profileFor(parent).model === 'capable' ? parent : 'normal';
+  const tier: Tier = physical === 'fast' ? 'fast' : wanted.thinking ? capableReasoningTier(config, wanted.thinking) : profileFor(parent).model === 'capable' ? parent : 'normal';
   const model = config.models[physical];
   const thinking = wanted.thinking ?? thinkingFor(config, tier);
   if (!model.enabled) return { tier: parent, ignored: `the ${physical} model is disabled` };

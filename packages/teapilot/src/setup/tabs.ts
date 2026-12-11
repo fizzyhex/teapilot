@@ -114,9 +114,9 @@ async function readyOllama(s: Session): Promise<void> {
 function candidate(s: Session) {
   const config = cloneConfig(s.draft.config), env = { ...s.draft.env };
   const problems: string[] = [], pending: InstallJob[] = [];
-  let roles: PhysicalModel[] = s.source === 'endpoint' ? ['capable'] : physicalModels.filter(role => config.models[role].enabled);
+  let roles = physicalModels.filter(role => config.models[role].enabled);
   let displayModel: string | undefined;
-  let changed = s.source === 'endpoint';
+  let changed = s.source === 'endpoint' || s.source === 'strata';
   const jobs = [...new Set(Object.values(s.assignments))];
   if (usesOllama(s) && jobs.length) {
     changed = true;
@@ -174,7 +174,7 @@ async function source(s: Session, signal: AbortSignal): Promise<TabResult> {
     return;
   }
   if (picked.unavailable) return 'source';
-  if (picked.driver && picked.id !== 'ollama') {
+  if (picked.driver?.ownership === 'managed' && picked.id !== 'ollama') {
     const driver = picked.driver;
     // Installing and starting the runtime must not be interrupted by a tab change.
     await screen.lock(`Preparing ${driver.label}...`, () => driver.ensure({ ui: screen, signal: s.signal, verbose: s.verbose }));
@@ -190,11 +190,12 @@ async function source(s: Session, signal: AbortSignal): Promise<TabResult> {
   }
   // Ask on a copy so leaving part-way through keeps the previous endpoint.
   const env = { ...draft.env };
-  const endpoint = endpointDriver(await askEndpoint(screen, env, cloneConfig(draft.config)));
+  const endpoint = picked.driver ?? endpointDriver(await askEndpoint(screen, env, cloneConfig(draft.config)));
   const provisioned = await endpoint.provision({ ui: screen, signal });
   restoreModels(s);
-  applyProvisioned(draft.config, draft.env, endpoint, provisioned);
-  s.source = 'endpoint'; screen.mark('source', 'changed');
+  const { roles } = applyProvisioned(draft.config, draft.env, endpoint, provisioned);
+  finishModels(draft.config, draft.env, roles);
+  s.source = picked.id; screen.mark('source', 'changed');
   // The endpoint already names its model, so there is nothing to install.
   return 'limits';
 }

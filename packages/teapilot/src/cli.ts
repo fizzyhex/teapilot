@@ -228,7 +228,7 @@ async function main(): Promise<void> {
           if (!await ui.confirm('Continue without web search? The answer will be unverified against current sources.')) throw error;
           presentation.start();
           result = await runHost(config, { ...request, web: false, steering, shellTurn }, dependencies);
-          result.text = `Web search was unavailable. This answer is unverified against current sources.\n\n${result.text}`;
+          result.text = `-# note: web search is down.\n\n${result.text}`;
         }
       } finally { stopKeys(); }
       // A conversational reply is shown a line at a time, like messages arriving, and without a result line.

@@ -1,4 +1,4 @@
-import { isInkling, type Config, type ModelConfig, type PhysicalModel, type ReasoningLevel, type Tier, type Workload } from '../config.js';
+import { isInkling, isStrataQwen, type Config, type ModelConfig, type PhysicalModel, type ReasoningLevel, type Tier, type Workload } from '../config.js';
 
 export type ThinkingLevel = ReasoningLevel;
 /** How each level is requested on the wire belongs to the model's reasoning protocol. */
@@ -17,9 +17,23 @@ export const executionProfiles: Record<Tier, ExecutionProfile> = {
 export const reasoningTier: Record<ThinkingLevel, Tier> = { off: 'normal', low: 'reasoning', medium: 'deep', high: 'deep', xhigh: 'deep' };
 export const escalationOrder: Tier[] = ['fast', 'normal', 'reasoning', 'deep'];
 export const inklingEffortTiers = { low: 'reasoning', medium: 'normal', high: 'deep' } as const;
-const inklingOrder: Tier[] = ['fast', inklingEffortTiers.low, inklingEffortTiers.medium, inklingEffortTiers.high];
+export const strataEffortTiers = { off: 'fast', low: 'reasoning', high: 'normal', xhigh: 'deep' } as const;
+const thinkingOrder: Tier[] = ['fast', 'reasoning', 'normal', 'deep'];
 export const usesInkling = (config: Config): boolean => config.models.capable.enabled && isInkling(config.models.capable);
-export const tierOrder = (config: Config): Tier[] => usesInkling(config) ? inklingOrder : escalationOrder;
+export const usesStrata = (config: Config): boolean => config.models.capable.enabled && isStrataQwen(config.models.capable);
+export const tierOrder = (config: Config): Tier[] => usesInkling(config) || usesStrata(config) ? thinkingOrder : escalationOrder;
+
+export function defaultThinkingTier(config: Config): Tier | undefined {
+  if (usesInkling(config)) return inklingEffortTiers.medium;
+  if (usesStrata(config) && config.models.capable.reasoningEfforts.includes('high')) return strataEffortTiers.high;
+}
+
+/** Capable-model tier for a probe or explicit junior effort. */
+export function capableReasoningTier(config: Config, level: ThinkingLevel): Tier {
+  if (usesInkling(config) && level === 'medium') return inklingEffortTiers.medium;
+  if (usesStrata(config) && level === 'high') return strataEffortTiers.high;
+  return reasoningTier[level];
+}
 
 export function profileFor(tier: Tier): ExecutionProfile { return executionProfiles[tier]; }
 /** The reasoning level a tier runs with under this configuration. */
@@ -28,12 +42,16 @@ export function thinkingFor(config: Config, tier: Tier): ThinkingLevel {
     if (tier === inklingEffortTiers.medium) return 'medium';
     if (tier === inklingEffortTiers.high) return 'high';
   }
+  if (usesStrata(config)) {
+    if (tier === 'normal') return config.models.capable.reasoningEfforts.includes('high') ? 'high' : 'off';
+    if (tier === 'deep') return 'xhigh';
+  }
   return tier === 'deep' ? config.policy.reasoning?.deepEffort ?? profileFor(tier).thinking : profileFor(tier).thinking;
 }
 export function effectiveProfile(config: Config, tier: Tier): ExecutionProfile {
   const profile = { ...profileFor(tier), thinking: thinkingFor(config, tier) }; const model = modelFor(config, tier);
   const order = tierOrder(config);
-  const maxOutputTokens = usesInkling(config) && (tier === 'normal' || tier === 'reasoning')
+  const maxOutputTokens = order === thinkingOrder && (tier === 'normal' || tier === 'reasoning')
     ? profileFor(tier === 'normal' ? 'reasoning' : 'normal').maxOutputTokens : profile.maxOutputTokens;
   // With no higher tier able to run on this model (e.g. local models without native
   // reasoning), this tier is the ceiling: use the model's configured limits in full.

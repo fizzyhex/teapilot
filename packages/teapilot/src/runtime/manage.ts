@@ -15,7 +15,7 @@ export async function manageRuntimes(action: string, config: Config, ui: SetupUI
   const urls = new Set(Object.values(config.models).filter(model => model.enabled).map(model => normalise(model.baseUrl)));
   const serving: Array<{ driver: RuntimeDriver; state: RuntimeInspection }> = [];
   for (const driver of Object.values(runtimes)) {
-    if (!driver) continue;
+    if (!driver || driver.ownership !== 'managed') continue;
     const state: RuntimeInspection = await during(ui, `Checking ${driver.label}...`, () => driver.inspect(signal));
     if (state.baseUrl && urls.has(normalise(state.baseUrl))) serving.push({ driver, state });
   }

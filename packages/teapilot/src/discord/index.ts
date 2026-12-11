@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAside, proposalRequest } from '../chat.js';
 import { loadConfig, type Config } from '../config.js';
-import { usesInkling } from '../routing/execution.js';
+import { profileAvailable, strataEffortTiers, thinkingFor, usesInkling, usesStrata } from '../routing/execution.js';
 import { repositoryOffered, repositoryPermissions, SessionGrants } from '../execution/grants.js';
 import { runHost, type HostRequest } from '../host.js';
 import { ShellJobs } from '../execution/jobs.js';
@@ -605,7 +605,8 @@ export async function serveDiscord({ config, settings, signal, connect, clock, s
   };
   const failed = (what: string) => (error: unknown) => log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`);
   const gateway = await connect(settings, {
-    inklingReasoning: usesInkling(config),
+    promptEfforts: usesStrata(config) ? Object.fromEntries(Object.entries(strataEffortTiers)
+      .filter(([effort, tier]) => profileAvailable(config, tier).available && thinkingFor(config, tier) === effort)) : usesInkling(config),
     message: message => void handle(message).catch(failed('Message handling')),
     command: command => void handleCommand(command).catch(failed('Command handling')),
     complete: completion => void handleComplete(completion).catch(failed('Completion')),

@@ -5,7 +5,7 @@ import type { IncomingMessage } from './access.js';
 import type { SideAnswer } from './aside-store.js';
 import type { CardButton, CardControls, DiscordTransport } from './bridge.js';
 import { browseGone, browseModal, browseModalPrefix, browsePrefix, browseRows, browseSubmit, type BrowseAction, type BrowseSession, type WorkspaceBrowser } from './browse.js';
-import { attachmentOption, commandText, discordCommands, interactionLifetimeMs, pageOption, pasteCommand, previewCommand, promptAttachments, promptCommand, promptSetup, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptSetup } from './commands.js';
+import { attachmentOption, commandText, discordCommands, interactionLifetimeMs, pageOption, pasteCommand, previewCommand, promptAttachments, promptCommand, promptSetup, replyCommand, replyMenu, resendMenu, shareMenu, treeOption, withoutUserInstall, type PromptEfforts, type PromptSetup } from './commands.js';
 import { isAside } from '../chat.js';
 import type { Permission } from '../execution/grants.js';
 import { grantPrefix, grantsGone, grantView, type GrantPanel } from './grants-panel.js';
@@ -108,7 +108,7 @@ export interface GatewayChoice {
   transport(): DiscordTransport;
 }
 export interface GatewayHandlers {
-  inklingReasoning?: boolean;
+  promptEfforts?: PromptEfforts;
   resendTarget?(channelId: string, messageId: string): string | undefined;
   openBrowser?(channelId: string, messageId: string, user: { id: string; name: string }): string | undefined;
   openEditorForMessage?(messageId: string, user: { id: string; name: string }): string | null | undefined;
@@ -221,7 +221,7 @@ function restAgent(): NonNullable<NonNullable<ClientOptions['rest']>['agent']> {
  * no public URL, webhook or local server. Approval clicks are accepted from allowlisted users only.
  */
 export async function connect(settings: DiscordSettings, handlers: GatewayHandlers, log: (text: string) => void): Promise<Gateway> {
-  const commandDefinitions = discordCommands(handlers.inklingReasoning ?? false);
+  const commandDefinitions = discordCommands(handlers.promptEfforts ?? false);
   const { ActionRowBuilder, ActivityType, ApplicationIntegrationType, ButtonBuilder, ButtonStyle, Client, Events, GatewayIntentBits, InteractionContextType, MessageFlags, MessageReferenceType, Partials, PermissionFlagsBits, StringSelectMenuBuilder, ThreadAutoArchiveDuration } = await import('discord.js');
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent],
@@ -745,7 +745,7 @@ export async function connect(settings: DiscordSettings, handlers: GatewayHandle
       answered = true;
       return offer(interaction, note, labels);
     };
-    const setup = interaction.isChatInputCommand() && isPrompt ? promptSetup(interaction.options.getString('mode'), interaction.options.getString('reasoning'), handlers.inklingReasoning) : {};
+    const setup = interaction.isChatInputCommand() && isPrompt ? promptSetup(interaction.options.getString('mode'), interaction.options.getString('reasoning'), handlers.promptEfforts) : {};
     const yolo = interaction.isChatInputCommand() && isPrompt && interaction.options.getBoolean('yolo') === true;
     const files = interaction.isChatInputCommand() && isPrompt
       ? Array.from({ length: promptAttachments }, (_, index) => interaction.options.getAttachment(attachmentOption(index))).filter((file): file is Attachment => !!file).map(incoming)
